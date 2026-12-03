@@ -181,7 +181,7 @@ final class KnifeTermView: LocalProcessTerminalView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        scheduleLinkScan()
+        scheduleLinkScan() // links weren't tracked while this tab was in the background
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -537,7 +537,9 @@ final class KnifeTermView: LocalProcessTerminalView {
     static let urlDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
 
     func scheduleLinkScan() { // also ThemeManager, after a text size change
-        // a tab that isn't on screen has no links to show; it rescans when re-attached
+        // Only the tab on screen has underlines to keep current. A background tab's output would
+        // otherwise run the detector over its whole screen on the main thread ~7×/s per busy tab;
+        // it rescans when it's shown (viewDidMoveToWindow), and a click rescans before it looks up.
         guard window != nil, !linkScanPending else { return }
         linkScanPending = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in

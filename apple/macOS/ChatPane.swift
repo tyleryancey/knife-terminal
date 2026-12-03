@@ -135,7 +135,7 @@ struct ChatPane: View {
             }
             // its own view: a keystroke re-renders the field, not every message above it
             Composer(font: mono(12), controller: controller, codex: codex, cwd: cwd, accent: accent, dropped: $dropped) { text in
-                tab.view.typeLine(text)
+                tab.whenAgentUp { tab.view.typeLine(text) }
                 // shown at once; the transcript's copy (user record or queue entry) replaces it
                 echoes.append((text.trimmingCharacters(in: .whitespacesAndNewlines), Date()))
             }
@@ -595,7 +595,7 @@ private struct Composer: View {
     @State private var pick = 0 // highlighted row of the slash menu
 
     /// Slash commands the CLI will take: its built-ins, plus skills + custom commands on disk
-    /// (~/.claude/commands/*.md, ~/.claude/skills/*/, and the project's .claude/ copies).
+    /// (~/.claude/commands/*.md, ~/.claude/skills/*/ — Knife 2's config dir instead — and the project's .claude/ copies).
     /// ponytail: the built-in list is static — a new CLI release means editing it here.
     private var commands: [String] {
         if codex {
@@ -606,7 +606,7 @@ private struct Composer: View {
             "permissions", "plugin", "pr-comments", "release-notes", "rename", "resume", "review", "rewind", "sandbox", "security-review",
             "skills", "stats", "status", "statusline", "tasks", "terminal-setup", "theme", "usage", "vim", "workflows"]
         let fm = FileManager.default
-        for root in [NSHomeDirectory() + "/.claude", cwd.map { $0 + "/.claude" }].compactMap({ $0 }) {
+        for root in [Instance.claudeDir, cwd.map { $0 + "/.claude" }].compactMap({ $0 }) {
             for f in (try? fm.contentsOfDirectory(atPath: root + "/commands")) ?? [] where f.hasSuffix(".md") { out.insert(String(f.dropLast(3))) }
             for d in (try? fm.contentsOfDirectory(atPath: root + "/skills")) ?? [] where fm.fileExists(atPath: root + "/skills/\(d)/SKILL.md") { out.insert(d) }
         }

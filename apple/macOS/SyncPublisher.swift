@@ -233,14 +233,16 @@ final class SyncPublisher {
                 if let data = Data(base64Encoded: String(text.dropFirst(CloudSync.imagePrefix.count))),
                    (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil,
                    (try? data.write(to: url)) != nil {
-                    tab.view.paste(url.path + " ")
+                    tab.whenAgentUp { tab.view.paste(url.path + " ") }   // a dormant tab starts its agent first
                 }
                 continue
             }
-            if text.count > 1 && text.hasSuffix("\r") || text == "\r" && tab.view.typing {
-                tab.view.typeLine(String(text.dropLast()))   // composer text: typed, not pasted
-            } else {
-                tab.view.send(txt: text)
+            tab.whenAgentUp {   // a dormant tab starts its agent first
+                if text.count > 1 && text.hasSuffix("\r") || text == "\r" && tab.view.typing {
+                    tab.view.typeLine(String(text.dropLast()))   // composer text: typed, not pasted
+                } else {
+                    tab.view.send(txt: text)
+                }
             }
         }
         // phone asked to open a project → new tab running claude, mirrored back

@@ -42,7 +42,7 @@ final class ThemeManager: ObservableObject {
 
     var current: TermTheme {
         let base = user.ghosttyPalette ? (isDark ? TermTheme.ghosttyDark : .ghosttyLight) : (isDark ? TermTheme.dark : .light)
-        return base.applying(user, dark: isDark)
+        return Instance.theme(base.applying(user, dark: isDark), dark: isDark) // a second Knife tints itself
     }
 
     func cycle() {

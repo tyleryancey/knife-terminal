@@ -1037,20 +1037,29 @@ private struct ProjectRow: View {
         return age == "now" ? "just now" : age + " ago"
     }
 
-    /// Its folder in Finder, its repo's web page (from the git remote; for another Mac's
-    /// project, the manifest's).
-    @ViewBuilder
-    static func links(_ p: Project, local: Bool) -> some View {
+    static func links(_ p: Project, local: Bool) -> some View { ProjectLinksMenu(project: p, local: local) }
+}
+
+/// Its folder in Finder, its repo's web page (from the git remote; for another Mac's project, the
+/// manifest's). A view of its own for the same reason as ProjectChatsMenu below: the remote lookup
+/// stats .git/config, and inline in the .contextMenu builder that ran per row per sidebar render.
+private struct ProjectLinksMenu: View {
+    let project: Project
+    let local: Bool
+
+    var body: some View {
         if local {
-            Button("Open Folder in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: p.path)) }
+            Button("Open Folder in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: project.path)) }
         }
-        let remote = local ? Manifest.remote(of: p.path) : Manifest.merged.first { $0.path == p.path }?.remote
+        let remote = local ? Manifest.remote(of: project.path) : Manifest.merged.first { $0.path == project.path }?.remote
         if let url = remote.flatMap(ProjectRef.webURL(forRemote:)) {
             Button("Open Repo Page (\(url.host ?? "web"))") { NSWorkspace.shared.open(url) }
         } else {
             Button("No Git Remote") {}.disabled(true)
         }
-        if let remote {
+        // Jobs are the main app's (Knife 2 doesn't sync): from Knife 2 this would rewrite the main
+        // app's ~/.knife/manifest.json with only this account's projects.
+        if let remote, !Instance.isSecondary {
             let tag = Manifest.tags[remote]
             Menu("Run Jobs On" + (tag.map { " (\($0))" } ?? "")) {
                 Button("auto — the executor") { Manifest.setRunOn(remote: remote, tag: nil) }
@@ -1381,7 +1390,7 @@ struct FooterBar: View {
                 sep
                 autoPickMenu
                 Spacer(minLength: 8)
-                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")")
+                Text("\(Instance.label)v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")")
                     .font(ui(9)).foregroundStyle(theme.faint).fixedSize()
             }
             .padding(.horizontal, 10).padding(.vertical, 5)

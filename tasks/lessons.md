@@ -87,3 +87,35 @@ after relaunching: "i much prefer the way that it looked before." Reverted (09a3
 own commit and is shown before it ships: a screenshot or mock first, or behind a setting that
 defaults to the current look. "Yes to the list" covers behavior; it doesn't sign off on a new
 skin for the whole app.
+
+## A second bundle id starts with empty preferences (2026-11-02, Knife 2)
+
+Knife 2 shipped with a new bundle id, so it read none of Knife 1's `defaults` — including `chime = none`.
+It chimed on every wait; Eddie: "the notifs are annoying. i dont need sounds".
+
+**Rule:** when standing up another instance (new bundle id), diff the main app's domain first
+(`defaults export com.zelig.knifeterminal -`) and carry over behavioral prefs — `chime` above all. Eddie
+runs Knife silent: never introduce a sound that defaults on.
+
+## Never block on a subprocess inside a view body (2026-11-03, "knife keeps quitting")
+
+Right-clicking (or just re-rendering) a sidebar project row segfaulted the app: the row's
+`.contextMenu` builder called `Manifest.remote(of:)`, which on a cache miss ran
+`git remote get-url` through a login shell and `waitUntilExit()`ed on the main thread.
+`waitUntilExit` spins the run loop, SwiftUI's update-cycle observer fires re-entrantly mid-body,
+and it jumps through a null pointer (EXC_BAD_ACCESS at 0x0, `UC::DriverCore::continueProcessing`).
+
+**Anything reachable from `body` or a `.contextMenu` builder must be pure and fast**: no
+`Process`, no `waitUntilExit`, no nested run loops. Read files directly (git config is plain
+text; `Repos.originURL(inConfig:)` parses it) or compute off-main and publish into state.
+A `.contextMenu` builder runs on *every* render of the row, not only on right-click.
+
+## Shells under the Knife process are not its tabs (2026-11-17, "why is my knife app so slow")
+
+I counted Knife's child zsh processes (69), called them tabs, and timed the per-tab `pgrep` loop
+over all of them: "7.4 s freeze across 69 tabs". Knife had 29 tabs; the other 41 shells belonged
+to closed tabs that never exited (the bug found an hour later). The real figure was ~3 s.
+
+**Rule:** ask the app what it has, don't infer it from the process table: `tab status <id>` on
+the socket answers "gone" for a closed tab, and session.json lists the open ones. A mismatch
+between the two counts is itself the finding.
