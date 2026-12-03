@@ -25,12 +25,20 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-26
+    # Xcode 27: the iOS app uses iOS 27.1 APIs (the iPhone Duo bar, behind #available), which
+    # the macos-26 image's Xcode 26 SDKs don't have.
+    runs-on: xcode-27
     timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E 'iOS|macOS'
 
       - name: Version
         run: |

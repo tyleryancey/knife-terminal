@@ -25,7 +25,7 @@ Where the three lines collide (settled once in the merge commit; expect them aga
 
 ## Building and installing
 
-Needs Xcode and xcodegen (`brew install xcodegen`). There is no CW&T signing team here, so build ad-hoc signed:
+Needs Xcode 27 (the iOS app uses the iOS 27.1 SDK) and xcodegen (`brew install xcodegen`). There is no CW&T signing team here, so build ad-hoc signed:
 
     cd apple && xcodegen generate
     xcodebuild build -project KnifeTerminal.xcodeproj -scheme KnifeMac -configuration Release \
@@ -41,7 +41,7 @@ Install with `scripts/install-release.sh "_claude_build/DerivedData/Build/Produc
 
 ## Releases on GitHub
 
-`.github/workflows/fork-release.yml` builds, tests and smoke-tests every push to `tyler` that touches `apple/`, and any manual run, once Actions are enabled on the fork. It publishes `v<version>-tyler` only from a manual run with "publish" ticked or a commit whose message contains `[release]`; `scripts/install-release.sh v<version>-tyler` installs that release.
+`.github/workflows/fork-release.yml` builds, tests and smoke-tests every push to `tyler` that touches `apple/`, and any manual run, once Actions are enabled on the fork. It runs on the `xcode-27` image: the iOS app needs the iOS 27.1 SDK, which the `macos-26` image lacks. GitHub's macOS arm64 runners are sometimes short of capacity; a job that no runner picks up within about 15 minutes is cancelled before any step runs, and `gh run rerun <id>` tries again. It publishes `v<version>-tyler` only from a manual run with "publish" ticked or a commit whose message contains `[release]`; `scripts/install-release.sh v<version>-tyler` installs that release.
 
 The combined merge (1.4.44 + Eddie + Andrew) was checked for syntax and for names either side removed, but not compiled when it was made: the first Actions run, or a local build, is its first real compile.
 
