@@ -1,5 +1,7 @@
 # Knife Terminal
 
+> **This fork** merges [CW&T's Knife Terminal](https://github.com/cheewee2000/knife-terminal) 1.4.44 with [Eddie Cohen's fork](https://github.com/eddieinfinitemachine/knife-terminal) (sidebar folders and grouping, prompt rail, session board, Knife 2) and [Andrew Zuckerman's](https://github.com/andrewzstudio/knife-terminal) (session board rework, installer). Its branch is `tyler`; `main` mirrors CW&T's. See `CLAUDE.md` for building and for merging later work.
+
 `CWT_STE3XM1_2607` · accent `#B1A57E` · v1.4.5
 
 CW&T's own terminal. Native Swift — SwiftUI + [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) on macOS, with an iOS companion app that mirrors the Mac's live sessions over CloudKit. (The original Electron app lives in `legacy/electron/`.)

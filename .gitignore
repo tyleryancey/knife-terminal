@@ -10,3 +10,4 @@ apple/macOS/KnifeMacDev.entitlements
 local.mk
 apple/DerivedData2/
 build/
+_claude_build/
