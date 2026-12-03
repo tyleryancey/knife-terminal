@@ -1,11 +1,14 @@
 import AppKit
 import KnifeKit
+import Security
 
 @MainActor
 final class AppModel: ObservableObject {
     static let shared = AppModel()
 
     let theme = ThemeManager()
+    let prompts = PromptStore(path: Manifest.dir + "/prompts.json")
+    let clips = ClipPile(path: Manifest.dir + "/clips.json")
     var windows: [KnifeWindowController] = []
     weak var mostRecentWindow: KnifeWindowController?
     private var nextTabId = Manifest.tabIdBase
@@ -22,6 +25,17 @@ final class AppModel: ObservableObject {
     func tab(_ id: Int) -> TabModel? { tabById[id] }
     func window(of tab: TabModel) -> KnifeWindowController? { owner[tab.id] }
 
+    /// The tab, in any window, that has this Claude session open (from its hooks).
+    func tab(session id: String) -> TabModel? { tabById.values.first { $0.sessionId == id } }
+
+    /// Bring a tab forward: its window to the front, the tab active.
+    func reveal(_ tab: TabModel) {
+        guard let wc = owner[tab.id] else { return }
+        wc.showBoard = false
+        wc.activate(tab.id)
+        wc.window?.makeKeyAndOrderFront(nil)
+    }
+
     /// The window to talk to: key, else most recently used, else any.
     func frontWindow() -> KnifeWindowController? {
         if let k = NSApp.keyWindow, let wc = windows.first(where: { $0.window == k }) { return wc }
@@ -32,7 +46,7 @@ final class AppModel: ObservableObject {
     // ─── Lifecycle ───
 
     func start() {
-        socket = UnixSocketServer(path: (NSHomeDirectory() as NSString).appendingPathComponent(".knife-terminal.sock")) { [weak self] msg in
+        socket = UnixSocketServer(path: Instance.socketPath) { [weak self] msg in
             DispatchQueue.main.sync { self?.handleSocketMessage(msg) }   // sync: the reply goes back on the same connection
         }
         socket?.start()
@@ -46,10 +60,11 @@ final class AppModel: ObservableObject {
         saveTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
             Task { @MainActor in
                 AppModel.shared.saveSession()
+                for wc in AppModel.shared.windows { wc.refreshTabGroups() } // a cd, and groups reordered by recency
                 AppModel.shared.checkSocket()
             }
         }
-        if Self.hasCloudKitEntitlement {
+        if Self.syncAllowed {
             let publisher = SyncPublisher()
             sync = publisher
             publisher.start()
@@ -60,6 +75,7 @@ final class AppModel: ObservableObject {
     func restartSync() {
         sync?.stop()
         Collab.shared.dropMirrors() // they belong to the zone we are leaving
+        guard Self.syncAllowed else { sync = nil; return }
         let publisher = SyncPublisher()
         sync = publisher
         publisher.start()
@@ -71,6 +87,11 @@ final class AppModel: ObservableObject {
         guard let task = SecTaskCreateFromSelf(nil) else { return false }
         return SecTaskCopyValueForEntitlement(task, "com.apple.developer.icloud-services" as CFString, nil) != nil
     }
+
+    /// Whether this app publishes to iCloud at all. A second Knife (another Claude account) never
+    /// syncs: the phone mirror and the job runner are the main app's, and two publishers would
+    /// collide on tab ids (both instances on one Mac share Manifest.tabIdBase).
+    private static var syncAllowed: Bool { hasCloudKitEntitlement && !Instance.isSecondary }
 
     func checkSocket() { socket?.rebindIfNeeded() }
 
@@ -170,7 +191,8 @@ final class AppModel: ObservableObject {
         if let cwd = req.cwd { Projects.touch(cwd) }
         let wc = frontWindow() ?? newWindow(withTab: false)
         wc.addTab(TabOptions(cwd: req.cwd, cmd: req.cmd, title: req.title,
-                             restoreCmd: ["claude": "claude -c", "codex": "codex resume --last"][req.cmd ?? ""]))
+                             restoreCmd: ["claude": "claude -c", "codex": "codex resume --last"][req.cmd ?? ""],
+                             lastActivity: Date()))
     }
 
     // ─── Jobs: the executor runs each request in its own tab (knife-job.sh) ───
@@ -369,12 +391,15 @@ final class AppModel: ObservableObject {
         if let tab = tabById[id] { // this tab's own transcript, so its chat never shows a sibling tab's session
             if type == "SessionEnd" { tab.transcriptPath = nil }
             else if let p = hook["transcript_path"] as? String, !p.isEmpty { tab.transcriptPath = p }
+            // remember which conversation lives in this tab so a relaunch can --resume it; any tab,
+            // even a plain shell that ran `claude` — restoreCommand checks claude is still running
+            if let sid = hook["session_id"] as? String, sid.range(of: "^[A-Za-z0-9-]+$", options: .regularExpression) != nil {
+                let next: String? = type == "SessionEnd" ? nil : sid
+                if tab.sessionId != next { tab.sessionId = next; saveSessionSoon() }
+            }
+            PromptRails.shared.hookFired(tab) // the transcript moved: the rail reads it again
         }
         if type == "SessionStart" { return nil } // hooked only to learn the new transcript (/clear, resume)
-        if let tab = tabById[id], tab.agents == [.claude],   // only while claude is what the tab runs
-           let sid = hook["session_id"] as? String, sid.isSessionId {
-            tab.sessionId = sid
-        }
         if let tab = tabById[id] { // a question is up from its PreToolUse until any non-notification event
             if hook["hook_event_name"] as? String == "PreToolUse", hook["tool_name"] as? String == "AskUserQuestion" { tab.askStarted() }
             else if hook["hook_event_name"] as? String != "Notification" { tab.askEnded() }
@@ -412,7 +437,7 @@ final class AppModel: ObservableObject {
         switch verb {
         case "type":
             tab.working = false; tab.attention = false; tab.limited = false; tabStateChanged(tab)   // like a keypress: stale "waiting" cleared
-            tab.view.typeLine(arg)
+            tab.whenAgentUp { tab.view.typeLine(arg) }
             return "ok"
         case "key":   // one or more keys, space-separated, ~150 ms apart (menus need the gap)
             let keys = ["enter": "\r", "esc": "\u{1b}", "tab": "\t", "shift-tab": "\u{1b}[Z", "space": " ",
@@ -426,7 +451,9 @@ final class AppModel: ObservableObject {
             }
             tab.working = false; tab.attention = false; tab.limited = false; tabStateChanged(tab)
             let view = tab.view
-            for (i, seq) in seqs.enumerated() { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15 * Double(i)) { view.send(txt: seq) } }
+            tab.whenAgentUp {
+                for (i, seq) in seqs.enumerated() { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15 * Double(i)) { view.send(txt: seq) } }
+            }
             return "ok"
         case "read": return tab.view.plainScreen()
         case "links": return tab.view.linkSummary()
@@ -440,6 +467,7 @@ final class AppModel: ObservableObject {
     /// only chimes when no sub-agents are live, after a short quiet window.
     private func attention(id: Int, type: String, hook: [String: Any] = [:]) {
         let tab = tabById[id]
+        tab?.lastActivity = Date()
         if type == "StopFailure" { tab?.limited = hook["error"] as? String == "rate_limit" }
         else if type != "idle_prompt" { tab?.limited = false }   // the idle nag after it is no new turn
         if Self.workingEvents.contains(type) {
@@ -461,7 +489,13 @@ final class AppModel: ObservableObject {
                 if mainDone.contains(id) { return } // don't resurrect the dot after Stop
             default: break
             }
-            if let tab, !tab.working { tab.working = true; tabStateChanged(tab) }
+            if let tab {
+                tab.status = .working
+                if !tab.working {
+                    tab.working = true
+                    tabStateChanged(tab)
+                }
+            }
             return
         }
         pendingStop[id]?.cancel(); pendingStop.removeValue(forKey: id)
@@ -474,7 +508,10 @@ final class AppModel: ObservableObject {
         }
         if let tab, tab.working { tab.working = false; tabStateChanged(tab) }
         if type == "SessionEnd" { agents.removeValue(forKey: id); mainDone.remove(id); return }
-        if let tab { markAttention(tab, fromBell: false) }
+        if let tab {
+            tab.status = .needsInput
+            markAttention(tab, fromBell: false)
+        }
         chime()
         // StopFailure: an API error ended the turn instead of a Stop (rate_limit, overloaded, …)
         let failure = (hook["error"] as? String).map { $0 == "rate_limit" ? "hit the usage limit" : "stopped on an API error (\($0))" }
@@ -490,6 +527,7 @@ final class AppModel: ObservableObject {
             self.pendingStop.removeValue(forKey: id)
             if let tab = self.tabById[id] {
                 tab.working = false
+                tab.status = .ready
                 self.markAttention(tab, fromBell: false)
                 self.tabStateChanged(tab)
             }
@@ -513,8 +551,12 @@ final class AppModel: ObservableObject {
         if !HooksInstaller.installed() { chime() }
     }
 
+    /// Any system sound by name (`defaults write <bundle id> chime Blow`), or
+    /// `none` to leave the sound to your own hooks.
     func chime() {
-        NSSound(contentsOfFile: "/System/Library/Sounds/Glass.aiff", byReference: true)?.play()
+        let name = UserDefaults.standard.string(forKey: "chime") ?? "Glass"
+        guard name != "none" else { return }
+        NSSound(contentsOfFile: "/System/Library/Sounds/\(name).aiff", byReference: true)?.play()
     }
 
     /// The push says what the tab wants: the Notification's text ("Claude needs your permission to
@@ -534,7 +576,11 @@ final class AppModel: ObservableObject {
 
     // ─── Session persistence (same shape as the Electron session.json) ───
 
-    struct SavedTab: Codable { var title: String?; var cwd: String?; var cmd: String?; var active: Bool? }
+    /// `fixed`: the title is a pinned project name (sidebar tab), not whatever the
+    /// shell last set via OSC. Absent in files written before it existed.
+    struct SavedTab: Codable { var title: String?; var cwd: String?; var cmd: String?; var active: Bool?; var fixed: Bool?
+        var lastActive: Double?    // epoch seconds; restores active vs dormant across relaunches
+        var context: String?; var contextPinned: Bool? }
     struct SavedWindow: Codable { var bounds: Bounds?; var tabs: [SavedTab]
         struct Bounds: Codable { var x: Double; var y: Double; var width: Double; var height: Double } }
     struct SavedSession: Codable { var windows: [SavedWindow] }
@@ -543,7 +589,7 @@ final class AppModel: ObservableObject {
 
     private var sessionURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Knife Terminal/session.json")
+            .appendingPathComponent(Instance.supportFolder + "/session.json")
     }
     private var legacySessionURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -558,6 +604,8 @@ final class AppModel: ObservableObject {
     }
 
     func saveSession() {
+        // one pass over the process table for every tab: this runs on the main thread on a timer
+        let agents = TabModel.agentsByShell(Set(windows.flatMap(\.tabs).map(\.shellPid).filter { $0 > 0 }))
         let saved = windows.compactMap { wc -> SavedWindow? in
             // guest tabs come back through the share, not the session file; a job's own tab has
             // nothing to resume and would return as an empty "job: …" shell on every launch
@@ -565,7 +613,6 @@ final class AppModel: ObservableObject {
             guard !own.isEmpty else { return nil }
             let b = wc.window?.frame ?? .zero
             let tabs = own.map { t in
-                // `claude -c` would reopen the folder's latest session — two tabs in one project would both get it
                 // A tab whose folder was missing when it opened (volume not mounted, Dropbox not
                 // synced yet) is sitting in the home directory: keep the folder it belongs to,
                 // or the next save forgets the project for good.
@@ -574,8 +621,10 @@ final class AppModel: ObservableObject {
                 let live = t.currentCwd
                 let missing = (live == nil || live == NSHomeDirectory())
                     && (t.opts.cwd.map { !FileManager.default.fileExists(atPath: $0) } ?? false)
-                return SavedTab(title: t.title, cwd: missing ? t.opts.cwd : live, cmd: (t.agents == [.claude] ? t.sessionId.map { "claude --resume \($0)" } : nil) ?? t.opts.restoreCmd, // claude's own session only while claude is what the tab runs
-                         active: t.id == wc.activeId)
+                return SavedTab(title: t.title, cwd: missing ? t.opts.cwd : live, cmd: Self.restoreCommand(for: t, claudeRunning: agents[t.shellPid] == "claude"),
+                         active: t.id == wc.activeId, fixed: t.titleIsFixed,
+                         lastActive: t.lastActivity?.timeIntervalSince1970,
+                         context: t.context, contextPinned: t.contextPinned ? true : nil)
             }
             return SavedWindow(bounds: .init(x: b.origin.x, y: b.origin.y, width: b.width, height: b.height), tabs: tabs)
         }
@@ -588,9 +637,21 @@ final class AppModel: ObservableObject {
         } catch {}
     }
 
+    /// What to type into the restored shell so the tab comes back doing what it
+    /// was doing. A Claude tab resumes its exact conversation when the hooks
+    /// have told us its id; a Claude tab we only know is running (hooks off, or
+    /// a session older than the hooks) continues the most recent one in its
+    /// cwd; anything else keeps whatever it was opened with.
+    static func restoreCommand(for t: TabModel, claudeRunning: Bool) -> String? {
+        guard claudeRunning else { return t.opts.restoreCmd }
+        if let sid = t.sessionId { return "claude --resume \(sid)" }
+        return t.opts.restoreCmd ?? "claude -c"
+    }
+
     private func restoreSession() {
         var session: SavedSession?
-        for url in [sessionURL, legacySessionURL] {
+        // only the main app inherits the Electron session; a second Knife starts from its own
+        for url in Instance.isSecondary ? [sessionURL] : [sessionURL, legacySessionURL] {
             if let data = try? Data(contentsOf: url) {
                 // the Electron file may be {windows:[…]} or legacy {tabs:[…]}
                 if let s = try? JSONDecoder().decode(SavedSession.self, from: data), !s.windows.isEmpty { session = s; break }
@@ -612,10 +673,16 @@ final class AppModel: ObservableObject {
         for w in session.windows {
             for t in w.tabs where t.cwd != nil {
                 let isShellName = t.title?.range(of: "^shell \\d+$", options: .regularExpression) != nil
+                let fixed = t.fixed ?? (t.cmd != nil) // older files: only sidebar tabs had a cmd
+                let lastActivity = t.lastActive.map(Date.init(timeIntervalSince1970:))
                 let tab = wc.addTab(TabOptions(cwd: t.cwd, cmd: t.cmd,
-                                               title: t.cmd != nil ? t.title : nil,
+                                               title: fixed ? t.title : nil,
                                                shownTitle: isShellName ? nil : t.title,
-                                               restoreCmd: t.cmd), activateIt: false)
+                                               context: t.context, contextPinned: t.contextPinned ?? false,
+                                               restoreCmd: t.cmd,
+                                               deferCmd: TabTier.defersRestore(cmd: t.cmd, lastActivity: lastActivity),
+                                               lastActivity: lastActivity),
+                                    activateIt: false)
                 if t.active == true, activeTabId == nil { activeTabId = tab.id }
             }
         }

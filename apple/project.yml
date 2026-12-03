@@ -13,10 +13,28 @@ settings:
     SWIFT_VERSION: "5.9"
     MARKETING_VERSION: "1.4.44"
     CURRENT_PROJECT_VERSION: "1.1.14"  # CFBundleVersion must increase each release — Sparkle compares it
+    # CloudKit container the Mac and iOS apps sync through (read at runtime via
+    # the KnifeCloudContainer Info.plist key). Override with your own team's
+    # container when signing outside CW&T — it must match the entitlements.
+    KNIFE_CLOUD_CONTAINER: iCloud.com.cwandt.knifeterminal
+    # Sparkle appcast the Mac app updates from (Info.plist SUFeedURL). This fork's
+    # builds read its own feed, kept empty, so a CW&T release can't replace them with
+    # a build that lacks the fork's work. To follow CW&T's releases instead, use
+    # https://raw.githubusercontent.com/cheewee2000/knife-terminal/main/appcast.xml
+    KNIFE_FEED_URL: https://raw.githubusercontent.com/tyleryancey/knife-terminal/tyler/appcast-tyler.xml
+    # A second Knife for another Claude Code account (`make install-mac-2`, see the Makefile). Empty = the
+    # main app. Read at runtime from Info.plist by macOS/Instance.swift.
+    KNIFE_APP_NAME: Knife Terminal
+    KNIFE_ICON: icon
+    KNIFE_INSTANCE: ""
+    KNIFE_CLAUDE_CONFIG_DIR: ""
+    KNIFE_TINT: ""
 
 packages:
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm
+    # 1.20.x, as CW&T pins it: 1.99 makes `selection` internal and drops getTerminal()
+    # and the dataReceived override KnifeTermView is built on
     minorVersion: 1.20.0
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
@@ -45,16 +63,20 @@ targets:
       properties:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        CFBundleName: Knife Terminal
-        CFBundleDisplayName: Knife Terminal
-        CFBundleIconFile: icon
+        CFBundleName: $(KNIFE_APP_NAME)
+        CFBundleDisplayName: $(KNIFE_APP_NAME)
+        CFBundleIconFile: $(KNIFE_ICON)
+        KnifeInstance: $(KNIFE_INSTANCE)
+        KnifeClaudeConfigDir: $(KNIFE_CLAUDE_CONFIG_DIR)
+        KnifeTint: $(KNIFE_TINT)
         LSMinimumSystemVersion: "14.0"
         NSPrincipalClass: NSApplication
         ATSApplicationFontsPath: "."
         NSAppleEventsUsageDescription: Knife Terminal opens folders and scripts you send it.
         NSHumanReadableCopyright: CW&T
+        KnifeCloudContainer: $(KNIFE_CLOUD_CONTAINER)
         CKSharingSupported: true
-        SUFeedURL: https://raw.githubusercontent.com/cheewee2000/knife-terminal/main/appcast.xml
+        SUFeedURL: $(KNIFE_FEED_URL)
         SUPublicEDKey: IsZ2LtddRqNHFHsp6U40Gw/A6sWIJO4m5xJYr1r4qic=
         SUEnableAutomaticChecks: true
         CFBundleDocumentTypes:
@@ -110,10 +132,13 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleName: Knife
         CFBundleDisplayName: Knife
+        KnifeCloudContainer: $(KNIFE_CLOUD_CONTAINER)
         UILaunchScreen: {}
         UIAppFonts:
-          - SpaceMono-Regular.ttf
-          - SpaceMono-Bold.ttf
+          - JetBrainsMono-Regular.ttf
+          - JetBrainsMono-Bold.ttf
+          - JetBrainsMono-Italic.ttf
+          - JetBrainsMono-BoldItalic.ttf
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationPortraitUpsideDown

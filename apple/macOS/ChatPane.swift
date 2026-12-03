@@ -43,6 +43,10 @@ struct ChatPane: View {
     }
     private var currentHit: String? { hits.isEmpty ? nil : hits[min(hit, hits.count - 1)] }
 
+    /// Every mono(_:) in this view: message text follows View › Bigger/Smaller Text, scaled
+    /// with the terminal's size (shadows the shared mono, which the sidebar and git panel keep).
+    private func mono(_ size: CGFloat) -> Font { Font.custom("Space Mono", size: size * theme.textScale) }
+
     var body: some View {
         Group {
             if msgs.isEmpty { TerminalPane(controller: controller) } else {
@@ -115,6 +119,10 @@ struct ChatPane: View {
                     reveal(id) // open its run / input first, then scroll once it's laid out
                     DispatchQueue.main.async { withAnimation { proxy.scrollTo(id, anchor: .center) } }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: .knifeChatScrollTo)) { note in // the prompt rail
+                    guard note.object as? KnifeWindowController === controller, let id = note.userInfo?["id"] as? String else { return }
+                    withAnimation { proxy.scrollTo(id, anchor: .top) }
+                }
             }
             Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1)
             let model = msgs.last { $0.model != nil }?.model
@@ -126,8 +134,8 @@ struct ChatPane: View {
                 .padding(.horizontal, 16).padding(.top, 8)
             }
             // its own view: a keystroke re-renders the field, not every message above it
-            Composer(font: mono(12), codex: codex, cwd: cwd, accent: accent, dropped: $dropped) { text in
-                tab.view.typeLine(text)
+            Composer(font: mono(12), controller: controller, codex: codex, cwd: cwd, accent: accent, dropped: $dropped) { text in
+                tab.whenAgentUp { tab.view.typeLine(text) }
                 // shown at once; the transcript's copy (user record or queue entry) replaces it
                 echoes.append((text.trimmingCharacters(in: .whitespacesAndNewlines), Date()))
             }
@@ -548,16 +556,18 @@ struct ChatPane: View {
 
 private struct Composer: View {
     let font: Font
+    let controller: KnifeWindowController // whose sidebar prompts and clips land in this draft
     let codex: Bool
     let cwd: String?
     let accent: Color
     @Binding var dropped: String // set by the pane's drop handler; taken into the draft here
     let send: (String) -> Void
     @State private var draft = ""
+    @FocusState private var focused: Bool
     @State private var pick = 0 // highlighted row of the slash menu
 
     /// Slash commands the CLI will take: its built-ins, plus skills + custom commands on disk
-    /// (~/.claude/commands/*.md, ~/.claude/skills/*/, and the project's .claude/ copies).
+    /// (~/.claude/commands/*.md, ~/.claude/skills/*/ — Knife 2's config dir instead — and the project's .claude/ copies).
     /// ponytail: the built-in list is static — a new CLI release means editing it here.
     private var commands: [String] {
         if codex {
@@ -568,7 +578,7 @@ private struct Composer: View {
             "permissions", "plugin", "pr-comments", "release-notes", "rename", "resume", "review", "rewind", "sandbox", "security-review",
             "skills", "stats", "status", "statusline", "tasks", "terminal-setup", "theme", "usage", "vim", "workflows"]
         let fm = FileManager.default
-        for root in [NSHomeDirectory() + "/.claude", cwd.map { $0 + "/.claude" }].compactMap({ $0 }) {
+        for root in [Instance.claudeDir, cwd.map { $0 + "/.claude" }].compactMap({ $0 }) {
             for f in (try? fm.contentsOfDirectory(atPath: root + "/commands")) ?? [] where f.hasSuffix(".md") { out.insert(String(f.dropLast(3))) }
             for d in (try? fm.contentsOfDirectory(atPath: root + "/skills")) ?? [] where fm.fileExists(atPath: root + "/skills/\(d)/SKILL.md") { out.insert(d) }
         }
@@ -609,6 +619,7 @@ private struct Composer: View {
             }
             TextField("message", text: $draft, axis: .vertical)
                 .textFieldStyle(.plain).font(font).lineLimit(1...6)
+                .focused($focused)
                 .foregroundStyle(isCommand ? accent : Color.primary)
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .onChange(of: draft) { pick = 0 }
@@ -627,6 +638,12 @@ private struct Composer: View {
                     if let t = typingCommand, !matches.isEmpty, matches[pick] != t { complete(matches[pick]); return }
                     send(draft)
                     draft = ""
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .knifeChatInsert)) { note in
+                    guard note.object as? KnifeWindowController === controller,
+                          let text = note.userInfo?["text"] as? String else { return }
+                    draft += text
+                    focused = true
                 }
         }
     }

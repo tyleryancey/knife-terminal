@@ -4,8 +4,8 @@ import KnifeKit
 import Sparkle
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    let updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+    let updaterController = SPUStandardUpdaterController(startingUpdater: !Instance.isSecondary, updaterDelegate: nil, userDriverDelegate: nil)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         AppModel.shared.checkSocket()
+        AppModel.shared.prompts.reload() // the file may have been edited by hand
         if let wc = AppModel.shared.frontWindow(), let t = wc.activeTab, t.attention {
             t.seen()
         }
@@ -63,7 +64,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Knife Terminal", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        appMenu.addItem(withTitle: "Check for Updates…", action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "").target = updaterController
+        if !Instance.isSecondary { // the second app is built from source (make install-mac-2), not from the appcast
+            appMenu.addItem(withTitle: "Check for Updates…", action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "").target = updaterController
+        }
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Make Default Terminal…", action: #selector(setDefault), keyEquivalent: "").target = self
         appMenu.addItem(withTitle: "Install Claude Code Alert Hooks…", action: #selector(installHooks), keyEquivalent: "").target = self
@@ -79,7 +82,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         main.addItem(withTitle: "Knife Terminal", action: nil, keyEquivalent: "").submenu = appMenu
 
         let shell = NSMenu(title: "Shell")
-        shell.addItem(withTitle: "New Tab", action: #selector(newTab), keyEquivalent: "t").target = self
+        // titled by validateMenuItem: what ⌘T does depends on the footer's claude on/off
+        shell.addItem(withTitle: "New Claude Tab", action: #selector(newTab), keyEquivalent: "t").target = self
+        let plain = shell.addItem(withTitle: "New Plain Shell", action: #selector(newPlainTab), keyEquivalent: "t")
+        plain.keyEquivalentModifierMask = [.command, .option]; plain.target = self
         shell.addItem(withTitle: "New Mini Terminal", action: #selector(newMini), keyEquivalent: "n").target = self
         shell.addItem(withTitle: "Close Tab", action: #selector(closeTab), keyEquivalent: "w").target = self
         shell.addItem(.separator())
@@ -108,10 +114,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let view = NSMenu(title: "View")
         view.addItem(withTitle: "Toggle Sidebar", action: #selector(toggleSidebar), keyEquivalent: "b").target = self
         view.addItem(withTitle: "Search Projects", action: #selector(focusSearch), keyEquivalent: "k").target = self
+        let board = view.addItem(withTitle: "Session Board", action: #selector(toggleBoard), keyEquivalent: "b")
+        board.keyEquivalentModifierMask = [.command, .shift]; board.target = self
         let git = view.addItem(withTitle: "Toggle Git Panel", action: #selector(toggleGitPanel), keyEquivalent: "b")
         git.keyEquivalentModifierMask = [.command, .option]; git.target = self
         let chat = view.addItem(withTitle: "Toggle Chat View", action: #selector(toggleChatView), keyEquivalent: "c")
         chat.keyEquivalentModifierMask = [.command, .option]; chat.target = self
+        view.addItem(.separator())
+        let appearance = NSMenu(title: "Appearance")
+        for (title, mode) in [("Auto", ThemeMode.auto), ("Light", .light), ("Dark", .dark)] {
+            let item = appearance.addItem(withTitle: title, action: #selector(setAppearance(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+        }
+        appearance.addItem(.separator())
+        let cyc = appearance.addItem(withTitle: "Cycle Appearance", action: #selector(cycleAppearance), keyEquivalent: "t")
+        cyc.keyEquivalentModifierMask = [.command, .shift]; cyc.target = self
+        view.addItem(withTitle: "Appearance", action: nil, keyEquivalent: "").submenu = appearance
+        view.addItem(.separator())
+        view.addItem(withTitle: "Bigger Text", action: #selector(biggerText), keyEquivalent: "+").target = self
+        let bigger = view.addItem(withTitle: "Bigger Text", action: #selector(biggerText), keyEquivalent: "=")
+        bigger.isHidden = true; bigger.allowsKeyEquivalentWhenHidden = true; bigger.target = self // ⌘= without Shift
+        view.addItem(withTitle: "Smaller Text", action: #selector(smallerText), keyEquivalent: "-").target = self
+        view.addItem(withTitle: "Actual Size", action: #selector(actualSize), keyEquivalent: "0").target = self
         view.addItem(.separator())
         for i in 1...9 {
             let item = view.addItem(withTitle: "Tab \(i)", action: #selector(jumpToTab(_:)), keyEquivalent: "\(i)")
@@ -158,8 +183,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppModel.shared.adoptFolder(url.path)
     }
 
-    @objc private func newTab() {
-        if let wc = front { wc.addTab() } else { AppModel.shared.newWindow() }
+    @objc private func newTab() { openTab(claude: KnifeWindowController.autoClaude) }
+    @objc private func newPlainTab() { openTab(claude: false) }
+    private func openTab(claude: Bool) {
+        if let wc = front { wc.newTab(claude: claude) }
+        else if claude { AppModel.shared.newWindow(withTab: false).newTab(claude: true) }
+        else { AppModel.shared.newWindow() }
     }
     @objc private func newMini() { AppModel.shared.newMiniTerm() }
     @objc private func invite() { if let t = front?.activeTab { Collab.shared.invite(t) } }
@@ -193,10 +222,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func focusSearch() {
         NotificationCenter.default.post(name: .knifeFocusSearch, object: nil)
     }
+    @objc private func toggleBoard() { front?.showBoard.toggle() }
     @objc private func jumpToTab(_ sender: NSMenuItem) {
         guard let wc = front else { return }
-        let i = sender.tag - 1
-        if i < wc.tabs.count { wc.activate(wc.tabs[i].id) }
+        let order = wc.sidebarOrder, i = sender.tag - 1
+        if i < order.count { wc.activate(order[i].id) }
     }
     @objc private func agentCommand(_ sender: NSMenuItem) {
         guard let tab = front?.activeTab, tab.agent?.codex == false,
@@ -207,4 +237,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func prevTab() { front?.cycle(-1) }
     @objc private func setDefault() { DefaultTerminal.register() }
     @objc private func installHooks() { _ = HooksInstaller.install() }
+
+    @objc private func setAppearance(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = ThemeMode(rawValue: raw) else { return }
+        AppModel.shared.theme.mode = mode
+    }
+    @objc private func cycleAppearance() { AppModel.shared.theme.cycle() }
+    @objc private func biggerText() { AppModel.shared.theme.stepTextSize(1) }
+    @objc private func smallerText() { AppModel.shared.theme.stepTextSize(-1) }
+    @objc private func actualSize() { AppModel.shared.theme.textSize = ThemeManager.defaultTextSize }
+
+    // Checkmark the active appearance mode; say what ⌘T will open; grey out text size at either end of its range.
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(newTab) {
+            item.title = KnifeWindowController.autoClaude ? "New Claude Tab" : "New Shell Tab"
+        }
+        if item.action == #selector(setAppearance(_:)), let raw = item.representedObject as? String {
+            item.state = AppModel.shared.theme.mode.rawValue == raw ? .on : .off
+        }
+        let size = AppModel.shared.theme.textSize, sizes = ThemeManager.textSizes
+        if item.action == #selector(biggerText) { return size < sizes.upperBound }
+        if item.action == #selector(smallerText) { return size > sizes.lowerBound }
+        return true
+    }
 }

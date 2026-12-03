@@ -14,8 +14,10 @@ final class KnifeTermView: LocalProcessTerminalView {
     var onOutput: (() -> Void)?      // raw pty output landed (already in `ring`)
     var onBell: (() -> Void)?
     var onUserInput: (() -> Void)?   // real typing, not ESC[-prefixed reports
+    var onInterrupt: (() -> Void)?   // a lone Esc or ^C — stops the agent without a Stop hook
     var remoteSend: ((ArraySlice<UInt8>) -> Void)? // set on a guest tab: typing goes to the host, there's no local process
     let ring = OutputRingBuffer()
+    var editing = Editing()          // what you've typed, for Shift+arrows/⌘X/⌘Z (InputEditing.swift)
     private var findBarWatch: NSKeyValueObservation?
 
     // Find matches render as the selection, and the theme's subtle selection
@@ -55,6 +57,8 @@ final class KnifeTermView: LocalProcessTerminalView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        clipboardTap.view = self
+        terminalDelegate = clipboardTap
         bellStyle = .none // we run our own attention/chime logic
         registerForDraggedTypes([.fileURL])
         installKeyMonitor()
@@ -99,6 +103,7 @@ final class KnifeTermView: LocalProcessTerminalView {
         DispatchQueue.main.async { [weak self] in
             self?.onOutput?()
             self?.scheduleLinkScan()
+            self?.inputOutputArrived()
         }
     }
 
@@ -205,7 +210,7 @@ final class KnifeTermView: LocalProcessTerminalView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        scheduleLinkScan()
+        scheduleLinkScan() // links weren't tracked while this tab was in the background
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -220,6 +225,7 @@ final class KnifeTermView: LocalProcessTerminalView {
     // Editing chords (TerminalView.keyDown isn't open, so a local monitor):
     //   Shift+Enter        newline instead of submit (ESC CR, Claude Code's binding)
     //   ⌃Delete / ⌘Delete  delete the whole input line (^E ^U)
+    //   Shift+arrows, ⌘X/⌘C/⌘Z/⌘⇧Z  edit what you've typed (editKey)
     //   Delete w/selection erase the highlighted text on the input row
     //   typing / ⌘V w/selection  replace it
     private var keyMonitor: Any?
@@ -228,7 +234,7 @@ final class KnifeTermView: LocalProcessTerminalView {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.window,
                   self.window?.firstResponder === self else { return event }
-            return self.handleKey(event)
+            return self.watchingKey { self.handleKey(event) }
         }
     }
 
@@ -244,6 +250,7 @@ final class KnifeTermView: LocalProcessTerminalView {
             onUserInput?()
             return nil
         }
+        if editKey(event, mods) { return nil }
         if event.keyCode == 51, mods.isEmpty, selection.active {
             deleteSelection()
             return nil
@@ -267,13 +274,15 @@ final class KnifeTermView: LocalProcessTerminalView {
         let row = selection.start.row - t.getTopVisibleRow()
         let cur = t.getCursorLocation()
         guard row == cur.y else { return }
+        // SwiftTerm's selection ends before its end cell — the cells it draws
         let startCol = min(selection.start.col, selection.end.col)
         let endCol = max(selection.start.col, selection.end.col)
+        guard endCol > startCol else { return }
         var seq = ""
-        let dc = (endCol + 1) - cur.x
-        let steps = characters(onRow: row, from: min(cur.x, endCol + 1), to: max(cur.x, endCol + 1))
+        let dc = endCol - cur.x
+        let steps = characters(onRow: row, from: min(cur.x, endCol), to: max(cur.x, endCol))
         if dc != 0 { seq += String(repeating: dc < 0 ? "\u{1b}[D" : "\u{1b}[C", count: min(steps, 400)) }
-        seq += String(repeating: "\u{7f}", count: min(characters(onRow: row, from: startCol, to: endCol + 1), 400))
+        seq += String(repeating: "\u{7f}", count: min(characters(onRow: row, from: startCol, to: endCol), 400))
         send(txt: seq)
         onUserInput?()
     }
@@ -299,8 +308,11 @@ final class KnifeTermView: LocalProcessTerminalView {
             guard self.bounds.contains(p) else { return event }
             if event.type == .leftMouseDown {
                 self.downPoint = p
+                self.inputMouseDown()
                 return event
             }
+            // A click can move the cursor (ours, SwiftTerm's prompt clicks, the program's own).
+            if hypot(p.x - self.downPoint.x, p.y - self.downPoint.y) <= 3 { self.dropInput() }
             // No mouse-reporting check here: even when the TUI owns the mouse
             // (Claude Code turns reporting on), a click ON a link opens it —
             // that's the whole point. Non-link clicks fall through untouched.
@@ -328,7 +340,12 @@ final class KnifeTermView: LocalProcessTerminalView {
         // Focus in/out reports, mouse events, and query responses arrive here
         // too (all ESC-prefixed) — only real typing clears working/attention.
         if data.first != 0x1b { DispatchQueue.main.async { [weak self] in self?.onUserInput?() } }
+        // A bare ESC byte is the key; reports are longer ESC sequences.
+        if data.count == 1, data.first == 0x1b || data.first == 0x03 {
+            DispatchQueue.main.async { [weak self] in self?.onInterrupt?() }
+        }
         if let remoteSend { remoteSend(data); return }
+        noteSent(data)
         super.send(source: source, data: data)
     }
 
@@ -338,10 +355,37 @@ final class KnifeTermView: LocalProcessTerminalView {
     /// as Ctrl+J, Enter last. (Measured by Origin on 2.1.278: 512 chars per 20 ms stays typed.)
     func typeLine(_ text: String) {
         if let remoteSend { remoteSend(ArraySlice(Array((text + "\r").utf8))); return } // the host types it (SyncPublisher.consumeInputs)
-        var t = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-            .replacingOccurrences(of: "\t", with: "    ")
-        t = String(String.UnicodeScalarView(t.unicodeScalars.filter { $0 == "\n" || ($0.value >= 0x20 && $0.value != 0x7f) }))
+        var t = Self.typable(text)
         if t.hasSuffix("\\") { t += " " }   // a backslash before Enter makes it a newline
+        let enter = sendTyped(t) + 0.25
+        DispatchQueue.main.asyncAfter(deadline: .now() + enter) { [weak self] in self?.send(txt: "\r") }
+        typeFreeAt = Date().addingTimeInterval(enter + 0.05)
+    }
+
+    /// The same typing without the Enter: the text waits on the input line for you to finish it.
+    func typeText(_ text: String) { sendTyped(Self.typable(text)) }
+
+    /// Paste text the way ⌘V does, bracketed when the program turned that on (shells do), so a
+    /// multi-line block lands as one edit instead of running line by line. ESC is dropped so the
+    /// text can't close the bracket early.
+    func pasteText(_ text: String) {
+        var t = String(String.UnicodeScalarView(text.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars
+            .filter { $0 == "\n" || $0 == "\t" || ($0.value >= 0x20 && $0.value != 0x7f) }))
+        if getTerminal().bracketedPasteMode { t = "\u{1b}[200~" + t + "\u{1b}[201~" }
+        send(txt: t)
+        onUserInput?() // a bracketed paste starts with ESC, which send(source:) doesn't count as typing
+    }
+
+    /// CRs as newlines (Ctrl+J), tabs as spaces, other control characters dropped.
+    private static func typable(_ text: String) -> String {
+        let t = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\t", with: "    ")
+        return String(String.UnicodeScalarView(t.unicodeScalars.filter { $0 == "\n" || ($0.value >= 0x20 && $0.value != 0x7f) }))
+    }
+
+    /// Sends `t` in typing-speed chunks; returns how long until the last one is out.
+    @discardableResult
+    private func sendTyped(_ t: String) -> TimeInterval {
         let chars = Array(t)
         let chunks = stride(from: 0, to: chars.count, by: 256).map { String(chars[$0..<min($0 + 256, chars.count)]) }
         // Lines queue behind one another: two started together (phone inputs arriving in
@@ -350,11 +394,11 @@ final class KnifeTermView: LocalProcessTerminalView {
         for (i, c) in chunks.enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + start + 0.015 * Double(i)) { [weak self] in self?.send(txt: c) }
         }
-        let enter = start + 0.015 * Double(chunks.count) + 0.25
-        DispatchQueue.main.asyncAfter(deadline: .now() + enter) { [weak self] in self?.send(txt: "\r") }
-        typeFreeAt = Date().addingTimeInterval(enter + 0.05)
+        let done = start + 0.015 * Double(chunks.count)
+        typeFreeAt = Date().addingTimeInterval(done + 0.05)
+        return done
     }
-    private var typeFreeAt = Date.distantPast // when the last typeLine's Enter will have gone out
+    private var typeFreeAt = Date.distantPast // when the last typeLine's Enter (or typeText's last chunk) will have gone out
     var typing: Bool { typeFreeAt > Date() }   // a typeLine/paste is still going out: a bare Enter queues behind it
 
     /// Paste text as one bracketed paste (no Enter), queued behind any typeLine in flight.
@@ -364,6 +408,38 @@ final class KnifeTermView: LocalProcessTerminalView {
         DispatchQueue.main.asyncAfter(deadline: .now() + start) { [weak self] in self?.send(txt: s) }
         typeFreeAt = Date().addingTimeInterval(start + 0.3)
     }
+
+    // ─── Copies Knife makes land on the sidebar's clipboard pile ───
+
+    /// ⌘C / Edit › Copy with a selection: whatever SwiftTerm put on the pasteboard.
+    override func copy(_ sender: Any) {
+        super.copy(sender)
+        if let s = NSPasteboard.general.string(forType: .string) { AppModel.shared.clips.add(s) }
+    }
+
+    /// OSC 52 writes (Claude Code's /copy). SwiftTerm handles them in clipboardCopy, which isn't
+    /// open, so this sits in front of the view as its terminalDelegate and passes every call through.
+    private final class ClipboardTap: TerminalViewDelegate {
+        weak var view: TerminalViewDelegate?
+
+        func clipboardCopy(source: TerminalView, content: Data) {
+            view?.clipboardCopy(source: source, content: content) // still writes the pasteboard
+            guard let s = String(data: content, encoding: .utf8) else { return }
+            DispatchQueue.main.async { AppModel.shared.clips.add(s) }
+        }
+
+        func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) { view?.sizeChanged(source: source, newCols: newCols, newRows: newRows) }
+        func setTerminalTitle(source: TerminalView, title: String) { view?.setTerminalTitle(source: source, title: title) }
+        func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) { view?.hostCurrentDirectoryUpdate(source: source, directory: directory) }
+        func send(source: TerminalView, data: ArraySlice<UInt8>) { view?.send(source: source, data: data) }
+        func scrolled(source: TerminalView, position: Double) { view?.scrolled(source: source, position: position) }
+        func requestOpenLink(source: TerminalView, link: String, params: [String: String]) { view?.requestOpenLink(source: source, link: link, params: params) }
+        func bell(source: TerminalView) { view?.bell(source: source) }
+        func clipboardRead(source: TerminalView) -> Data? { view?.clipboardRead(source: source) }
+        func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) { view?.iTermContent(source: source, content: content) }
+        func rangeChanged(source: TerminalView, startY: Int, endY: Int) { view?.rangeChanged(source: source, startY: startY, endY: endY) }
+    }
+    private let clipboardTap = ClipboardTap() // terminalDelegate is weak: the view holds the tap
 
     /// The visible screen as styled runs (colors, bold, …) for the iOS mirror.
     /// The screen as plain text, trailing blanks trimmed (the overseer reads this).
@@ -462,7 +538,7 @@ final class KnifeTermView: LocalProcessTerminalView {
     }
 
     /// Cell metrics exactly as SwiftTerm computes them for hit testing.
-    private func cellSize() -> (w: CGFloat, h: CGFloat) {
+    func cellSize() -> (w: CGFloat, h: CGFloat) {
         let f = font
         let scale = max(window?.backingScaleFactor ?? 2, 1)
         let w = max(1, (f.advancement(forGlyph: f.glyph(withName: "W")).width * scale).rounded() / scale)
@@ -489,8 +565,10 @@ final class KnifeTermView: LocalProcessTerminalView {
     private var linkScanPending = false
     static let urlDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
 
-    private func scheduleLinkScan() {
-        // a tab that isn't on screen has no links to show; it rescans when re-attached
+    func scheduleLinkScan() { // also ThemeManager, after a text size change
+        // Only the tab on screen has underlines to keep current. A background tab's output would
+        // otherwise run the detector over its whole screen on the main thread ~7×/s per busy tab;
+        // it rescans when it's shown (viewDidMoveToWindow), and a click rescans before it looks up.
         guard window != nil, !linkScanPending else { return }
         linkScanPending = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
@@ -746,16 +824,16 @@ final class KnifeTermView: LocalProcessTerminalView {
     override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) { panel.dataSource = self }
     override func endPreviewPanelControl(_ panel: QLPreviewPanel!) { panel.dataSource = nil }
 
-    private func refreshLinkOverlay() {
+    func refreshLinkOverlay() { // also called by ThemeManager when the theme changes
         wantsLayer = true
         if linkLayer.superlayer !== layer {
             linkLayer.removeFromSuperlayer()
-            linkLayer.strokeColor = NSColor(red: 0xB1 / 255.0, green: 0xA5 / 255.0, blue: 0x7E / 255.0, alpha: 0.9).cgColor
             linkLayer.lineWidth = 1
             linkLayer.fillColor = nil
             linkLayer.zPosition = 10
             layer?.addSublayer(linkLayer)
         }
+        linkLayer.strokeColor = AppModel.shared.theme.accent.withAlphaComponent(0.9).cgColor
         let path = CGMutablePath()
         let (cellW, cellH) = cellSize()
         for link in screenLinks {

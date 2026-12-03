@@ -69,6 +69,7 @@ public extension TermTheme {
         let lift = style.greyReplacementHex.map(RGB.init) ?? foreground
         let lifted = ansi.map { Self.isGrey($0.r, $0.g, $0.b) ? lift : $0 }
         return TermTheme(background: background, foreground: foreground,
-                         cursor: cursor, cursorText: cursorText, ansi: lifted)
+                         cursor: cursor, cursorText: cursorText,
+                         accent: accent, attention: attention, ansi: lifted)
     }
 }

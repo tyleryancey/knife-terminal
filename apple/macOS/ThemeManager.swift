@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import SwiftTerm
 import KnifeKit
 
@@ -9,6 +10,12 @@ final class ThemeManager: ObservableObject {
     @Published var mode: ThemeMode {
         didSet { UserDefaults.standard.set(mode.rawValue, forKey: "theme"); apply() }
     }
+    /// View › Bigger/Smaller Text: one point size for every terminal in every window.
+    @Published var textSize: CGFloat {
+        didSet { UserDefaults.standard.set(Double(textSize), forKey: "textSize"); restyleAll() }
+    }
+    static let defaultTextSize: CGFloat = 13
+    static let textSizes: ClosedRange<CGFloat> = 9...24
     @Published var user: UserStyle {
         didSet { UserDefaults.standard.set(user.id, forKey: "userStyle"); apply() }
     }
@@ -16,6 +23,8 @@ final class ThemeManager: ObservableObject {
 
     init() {
         mode = ThemeMode(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "auto") ?? .auto
+        let saved = CGFloat(UserDefaults.standard.double(forKey: "textSize")) // 0 when never set
+        textSize = saved == 0 ? Self.defaultTextSize : Self.clamped(saved)
         user = UserStyle.named(UserDefaults.standard.string(forKey: "userStyle"))
             ?? .forMachine(username: NSUserName(), fullName: NSFullUserName())
         appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
@@ -33,13 +42,18 @@ final class ThemeManager: ObservableObject {
 
     var current: TermTheme {
         let base = user.ghosttyPalette ? (isDark ? TermTheme.ghosttyDark : .ghosttyLight) : (isDark ? TermTheme.dark : .light)
-        return base.applying(user, dark: isDark)
+        return Instance.theme(base.applying(user, dark: isDark), dark: isDark) // a second Knife tints itself
     }
 
     func cycle() {
         mode = switch mode { case .auto: .light; case .light: .dark; case .dark: .auto }
     }
 
+    func stepTextSize(_ delta: CGFloat) { textSize = Self.clamped(textSize + delta) }
+    private static func clamped(_ s: CGFloat) -> CGFloat { min(max(s, textSizes.lowerBound), textSizes.upperBound) }
+
+    /// The chat view's text follows the terminal's size, in proportion.
+    var textScale: CGFloat { textSize / Self.defaultTextSize }
     func cycleUser() {
         let all = UserStyle.all
         let i = all.firstIndex(of: user) ?? 0
@@ -72,10 +86,15 @@ final class ThemeManager: ObservableObject {
         NSColor(srgbRed: CGFloat(c.r) / 255, green: CGFloat(c.g) / 255, blue: CGFloat(c.b) / 255, alpha: 1)
     }
 
+    var accent: NSColor { nsColor(current.accent) }
+    var attention: NSColor { nsColor(current.attention) }
+    var accentColor: SwiftUI.Color { Color(nsColor: accent) }
+    var attentionColor: SwiftUI.Color { Color(nsColor: attention) }
+
     static func termFont(size: CGFloat, preferred: String? = nil) -> NSFont {
         preferred.flatMap { NSFont(name: $0, size: size) }
-            ?? NSFont(name: "Space Mono", size: size)
             ?? NSFont(name: "JetBrains Mono", size: size)
+            ?? NSFont(name: "Space Mono", size: size)
             ?? NSFont(name: "Menlo", size: size)
             ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
@@ -97,7 +116,14 @@ final class ThemeManager: ObservableObject {
         terminal.nativeForegroundColor = nsColor(t.foreground)
         terminal.caretColor = nsColor(t.cursor)
         terminal.selectedTextBackgroundColor = terminal.findBarVisible ? findHighlight : selectionTint
-        terminal.font = Self.termFont(size: 13 + CGFloat(user.termFontDelta), preferred: user.termFont)
+        // A new font re-fits the grid and resizes the pty (and soft-resets the terminal and drops the
+        // selection), so only on a real change — not on every theme flip.
+        let font = Self.termFont(size: textSize + CGFloat(user.termFontDelta), preferred: user.termFont)
+        if terminal.font != font {
+            terminal.font = font
+            terminal.scheduleLinkScan() // link underlines sit on the old grid until rescanned
+        }
+        terminal.refreshLinkOverlay()
         terminal.needsDisplay = true
     }
 }

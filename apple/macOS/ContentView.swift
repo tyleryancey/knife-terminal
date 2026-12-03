@@ -7,8 +7,15 @@ extension Notification.Name {
     static let knifeFocusSearch = Notification.Name("knife.focusSearch")
     static let knifeChatFind = Notification.Name("knife.chatFind") // object: window controller; userInfo["action"]: NSTextFinder.Action
     static let knifeToggleSidebar = Notification.Name("knife.toggleSidebar")
+    static let knifeChatInsert = Notification.Name("knife.chatInsert") // object: window controller; userInfo["text"]: String
 }
 
+// Chrome type: Helvetica Now Text (system-installed); the terminal grid stays monospace.
+func ui(_ size: CGFloat, bold: Bool = false) -> Font {
+    Font.custom(bold ? "HelveticaNowText-Medium" : "HelveticaNowText-Regular", size: size)
+}
+
+// Upstream's chat view and git panel are set in Space Mono.
 @MainActor
 func mono(_ size: CGFloat, bold: Bool = false) -> Font {
     let user = AppModel.shared.theme.user
@@ -72,11 +79,17 @@ struct ContentView: View {
                                 .contentShape(Rectangle())
                                 .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                                     .onChanged { v in sideWidth = max(160, min(480, v.location.x)) })
-                                .onHover { inside in inside ? NSCursor.resizeLeftRight.push() : NSCursor.pop() }
+                                // set(), not push/pop: an unmatched pop when the view redraws mid-hover
+                                // leaves the wrong cursor stuck app-wide
+                                .onContinuousHover { phase in
+                                    if case .active = phase { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
+                                }
                         )
                 }
                 Group {
-                    if chatView, let tab = controller.activeTab {
+                    if controller.showBoard {
+                        BoardView(controller: controller)
+                    } else if chatView, let tab = controller.activeTab {
                         ChatPane(controller: controller, tab: tab)
                             .id(tab.id) // fresh state per tab: echoes, opened runs, find never carry over
                     } else {
@@ -85,6 +98,7 @@ struct ContentView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .trailing) { if !controller.showBoard { PromptRail(controller: controller) } } // floats: no reflow
                 if gitPanel {
                     Rectangle().fill(Color.primary.opacity(0.12)).frame(width: 1)
                     GitPanel(controller: controller).frame(width: 280)
@@ -136,9 +150,37 @@ struct SidebarView: View {
     @ObservedObject var controller: KnifeWindowController
     @ObservedObject var theme = AppModel.shared.theme
     @State private var projects: [Project] = []
+    @State private var meta = Projects.SidebarMeta()
+    @State private var sectioned: [(ProjectSection, [Project])] = []
     @State private var elsewhere: [Project] = []   // in the manifest, checked out only on another Mac
     @State private var query = ""
-    @State private var draggingTabId: Int?
+    @State private var drag: SidebarDrag?
+    @State private var hoverSection: ProjectSection?
+    /// Something is flagged for review, as of the last rebuild — so the review header doesn't
+    /// come or go mid-drag (dragging the last one out leaves it, empty, until the drop).
+    @State private var hasReview = false
+    /// The sidebar's folders. A project drag files into them as it goes (like `sectioned`) and
+    /// endDrag saves what's on screen.
+    @State private var tree = FolderTree()
+    /// Where a dragged folder would land if let go now, or the folder a project is held over.
+    @State private var folderSpot: FolderSpot?
+    @State private var naming: FolderNaming?
+    @State private var folderNameText = ""
+    @AppStorage("knife.collapsedSections") private var collapsedRaw = ""
+    @AppStorage("knife.collapsedFolders") private var collapsedFoldersRaw = ""
+    @AppStorage("knife.expandedProjects") private var expandedRaw = ""   // see ExpandedProjects
+    /// project path → its recent chats, for expanded projects only. Read off the main thread, never in body.
+    @State private var chats: [String: [RecentChat]] = [:]
+    @AppStorage("autoClaude") private var autoClaude = true
+    @State private var renaming: Project?
+    @State private var renameText = ""
+    @State private var renamingTab: TabModel?
+    @State private var tabNameText = ""
+    @State private var tabContextText = ""
+    @AppStorage("knife.foldedTabGroups") private var foldedTabGroupsRaw = ""   // TabSection ids and TabTier fold keys, one per line
+    @State private var hoverTabGroup: String?   // the repo header (TabSection.id) under the pointer, for its "+"
+    @State private var activeRepo: RepoKey?   // the active tab's, for its prompt section
+    @State private var pointerInside = false
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -146,40 +188,69 @@ struct SidebarView: View {
             Color.clear.frame(height: 38) // room for traffic lights
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 1) {
-                    ForEach(controller.tabs) { tab in
-                        TabRow(tab: tab, active: tab.id == controller.activeId,
-                               activate: { controller.activate(tab.id) },
-                               close: { controller.closeTab(tab.id) })
-                            .opacity(draggingTabId == tab.id ? 0.4 : 1.0)
-                            .onDrag {
-                                draggingTabId = tab.id
-                                return NSItemProvider(object: String(tab.id) as NSString)
-                            }
-                            .onDrop(of: [.text], delegate: TabReorderDrop(
-                                targetId: tab.id, dragging: $draggingTabId, controller: controller))
-                            .contextMenu {
-                                if let dir = tab.currentCwd ?? tab.opts.cwd { agentMenu(dir) }
-                                if tab.opts.guest == nil {
-                                    Button("Invite to Session…") { Collab.shared.invite(tab) }
-                                } else {
-                                    Button(tab.opts.machine.map { "Close on \($0)" } ?? "Leave Session") { controller.closeTab(tab.id) }
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    // Tabs as active / dormant, repo groups under each (see TabGroups): under
+                    // active, groups with a tab needing input first, then working, then the
+                    // rest, most recent first; manual order kept within a group. Header clicks
+                    // fold. While nothing is active the tier header isn't drawn, so a window of
+                    // plain shells reads as a plain list of repo groups.
+                    VStack(alignment: .leading, spacing: 1) {
+                        let byId = Dictionary(controller.tabs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                        let folded = TabGroups.folded(foldedTabGroupsRaw)
+                        let tierHeaders = TabGroups.showsTierHeaders(controller.tabTiers)
+                        let indent = tierHeaders ? Self.indent(1) : 0
+                        ForEach(controller.tabTiers, id: \.tier) { tier in
+                            let tierShut = tierHeaders && folded.contains(tier.tier.foldKey)
+                            if tierHeaders { tabTierHeader(tier, folded: tierShut) }
+                            if !tierShut {
+                                ForEach(tier.repos, id: \.id) { section in
+                                    let shut = folded.contains(section.id)
+                                    tabGroupHeader(section, folded: shut, indent: indent)
+                                    if !shut {
+                                        ForEach(section.ids.compactMap { byId[$0] }) { tab in
+                                            tabRow(tab, groupName: section.group.name, indent: indent)
+                                        }
+                                    }
                                 }
                             }
+                        }
                     }
-                    Button(action: { controller.addTab() }) {
+                    // While the pointer is over the tabs, no tab changes tier or group and no
+                    // group moves: rows never move under a click, and a press isn't turned into a
+                    // drag by a row sliding away. Dots and status words keep updating live.
+                    .onHover { inside in
+                        if inside {
+                            controller.freezeTabGroups(true)
+                        } else {
+                            for t in controller.tabs { t.refreshRepoGroup() } // a cd, while the list held still
+                            withAnimation(.easeInOut(duration: 0.2)) { controller.freezeTabGroups(false) }
+                        }
+                    }
+                    // claude or a plain shell per the footer switch; shift-click for a plain shell once
+                    Button(action: { controller.newTab(claude: autoClaude && !NSEvent.modifierFlags.contains(.shift)) }) {
                         HStack(spacing: 6) {
-                            Text("+").font(mono(12))
-                            Text("new shell").font(mono(11))
+                            Text("+").font(ui(12))
+                            Text("new tab").font(ui(11))
                         }
                         .foregroundStyle(theme.muted)
                         .padding(.horizontal, 10).padding(.vertical, 4)
                     }
                     .buttonStyle(.plain)
+                    .help(autoClaude ? "new tab running claude  ⌘T\nshift-click or ⌥⌘T for a plain shell · right-click to choose"
+                                     : "new tab, plain shell  ⌘T — claude is off in the footer\nright-click to choose")
+                    // either way, whatever the switch says; ⌘T is only shown where it applies
+                    .contextMenu {
+                        Button("new claude tab") { controller.newTab(claude: true) }
+                            .keyboardShortcut(autoClaude ? KeyboardShortcut("t", modifiers: .command) : nil)
+                        Button("new plain shell") { controller.newTab(claude: false) }
+                            .keyboardShortcut("t", modifiers: [.command, .option])
+                    }
+
+                    PromptSections(controller: controller, repo: activeRepo)
 
                     // pick the agent for a new tab: one CLI, or several debating until they agree
                     Menu {
-                        agentMenuItems(controller.activeTab?.currentCwd ?? controller.activeTab?.opts.cwd ?? NSHomeDirectory())
+                        Self.agentMenuItems(controller.activeTab?.currentCwd ?? controller.activeTab?.opts.cwd ?? NSHomeDirectory())
                     } label: {
                         HStack(spacing: 6) {
                             Text("+").font(mono(12))
@@ -195,29 +266,49 @@ struct SidebarView: View {
 
                     TextField("⌘K search projects", text: $query)
                         .textFieldStyle(.plain)
-                        .font(mono(11))
+                        .font(ui(11))
                         .focused($searchFocused)
                         .padding(.horizontal, 10).padding(.bottom, 4)
                         .onSubmit {
-                            if let first = filtered.first { open(project: first) }
+                            if let first = query.trimmingCharacters(in: .whitespaces).isEmpty
+                                ? projects.first : filtered.first {
+                                open(project: first)
+                            }
                         }
                         .onExitCommand { query = ""; searchFocused = false }
 
-                    ForEach(filtered) { p in
-                        Button(action: { open(project: p) }) {
-                            HStack(spacing: 6) {
-                                if theme.user.emoticons {
-                                    Text(Emoji.forPath(p.path)).font(.system(size: 12))
+                    if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                        // Headers are always rendered: revealing them only while dragging
+                        // reflowed the whole list the instant a row was picked up, so the
+                        // row under the cursor was no longer the one you grabbed.
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(ProjectSection.allCases.filter { $0 != .review || hasReview }, id: \.self) { section in
+                                let rows = projects(in: section)
+                                let byPath = Dictionary(rows.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+                                sectionHeader(section)
+                                    .onDrop(of: [.text], delegate: ProjectSectionDrop(
+                                        target: section, drag: $drag,
+                                        hoverSection: $hoverSection, folderSpot: $folderSpot,
+                                        canMove: tree.canMove(_:to:),
+                                        liveMove: liveMove(_:into:),
+                                        end: endDrag))
+                                if !isCollapsed(section) {
+                                    ForEach(tree.lines(in: section, paths: rows.map(\.path), collapsed: isFolderCollapsed)) { line in
+                                        switch line {
+                                        case .folder(let f, let depth, let count):
+                                            folderHeader(f, depth: depth, count: count)
+                                        case .project(let path, let depth):
+                                            if let p = byPath[path] { sectionRow(p, in: section, depth: depth) }
+                                        }
+                                    }
                                 }
-                                Text(p.name).font(mono(11)).lineLimit(1)
-                                Spacer(minLength: 0)
                             }
-                            .padding(.horizontal, 10).padding(.vertical, 3)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .help(p.path)
-                        .contextMenu { projectMenu(p, local: true) }
+                        // the list's own right-click (rows and headers have theirs): folders from disk
+                        .contentShape(Rectangle())
+                        .contextMenu { rootsMenu }
+                    } else {
+                        ForEach(filtered) { p in projectRow(p) }
                     }
                     // manifest projects that only exist on another Mac — open = clone here
                     ForEach(filteredElsewhere) { p in
@@ -226,9 +317,9 @@ struct SidebarView: View {
                                 if theme.user.emoticons {
                                     Text(Emoji.forPath(p.path)).font(.system(size: 12))
                                 }
-                                Text(p.name).font(mono(11)).lineLimit(1)
+                                Text(p.name).font(ui(11)).lineLimit(1)
                                 Spacer(minLength: 0)
-                                Text("clone").font(mono(9))
+                                Text("clone").font(ui(9))
                             }
                             .foregroundStyle(theme.muted)
                             .padding(.horizontal, 10).padding(.vertical, 3)
@@ -243,52 +334,85 @@ struct SidebarView: View {
                 }
                 .padding(.vertical, 4)
             }
+            .onHover { inside in
+                pointerInside = inside
+                if !inside { refreshChats() } // what was held while the pointer was here catches up
+            }
 
         }
-        .onDrop(of: [.text], isTargeted: nil) { _ in draggingTabId = nil; return true }
-        .onAppear { reload() }
+        .onDrop(of: [.text], isTargeted: nil) { _ in
+            endDrag()
+            return true
+        }
+        .onAppear { rebuild(); refreshRepo() }
+        .onChange(of: controller.activeId) { old, new in
+            refreshRepo()
+            // ⌘1–9, a notification, the board…: the tab asked for shows, even in a folded group
+            let raw = TabGroups.revealing(active: new, previous: old, in: controller.tabTiers, folded: foldedTabGroupsRaw)
+            if raw != foldedTabGroupsRaw { foldedTabGroupsRaw = raw }
+        }
+        .alert(naming?.title ?? "", isPresented: Binding(
+            get: { naming != nil }, set: { if !$0 { naming = nil } })) {
+            TextField("name", text: $folderNameText)
+            Button("save") { commitFolderName() }
+            Button("cancel", role: .cancel) { naming = nil }
+        } message: {
+            Text("a folder in the sidebar only — nothing on disk changes")
+        }
+        // A hover exit never arrives if you leave the app with the pointer parked on
+        // the tabs; don't leave the list frozen until the mouse moves again.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { n in
+            guard (n.object as? NSWindow) === controller.window else { return }
+            controller.freezeTabGroups(false)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { n in
             guard (n.object as? NSWindow) === controller.window else { return }
-            reload()
+            rebuildIfIdle()
+            refreshRepo()
         }
-        .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in reload() } // manifest syncs every ~10s
+        .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in // manifest syncs every ~10s
+            rebuildIfIdle()
+            // a cd into or out of a repo shows up here; not while the pointer is over the sidebar,
+            // where the repo section appearing would slide every row below it under the pointer
+            if !pointerInside { refreshRepo() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .knifeFocusSearch)) { _ in
             if controller.window?.isKeyWindow ?? false { searchFocused = true }
         }
+        .alert("rename tab", isPresented: Binding(
+            get: { renamingTab != nil }, set: { if !$0 { renamingTab = nil } })) {
+            TextField("name", text: $tabNameText)
+            TextField("context", text: $tabContextText, prompt: Text("context — Claude fills this in as it works"))
+            Button("save") { commitTabRename() }
+            Button("cancel", role: .cancel) { renamingTab = nil }
+        } message: {
+            Text(renamingTab?.opts.cwd.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "")
+        }
+        .alert("rename project", isPresented: Binding(
+            get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("name", text: $renameText)
+            Button("save") { commitRename() }
+            Button("cancel", role: .cancel) { renaming = nil }
+        } message: {
+            Text(renaming.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "")
+        }
     }
 
-    /// Right-click a project: its folder in Finder, its repo's web page (from the git remote;
-    /// for another Mac's project, the manifest's).
+    /// Right-click a project that only exists on another Mac: its repo's web page (from the
+    /// manifest's remote). Local rows get the same links inside ProjectRow's own menu.
     @ViewBuilder
     private func projectMenu(_ p: Project, local: Bool) -> some View {
-        if local { agentMenu(p.path) }
-        if local {
-            Button("Open Folder in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: p.path)) }
-        }
-        let remote = local ? Manifest.remote(of: p.path) : Manifest.merged.first { $0.path == p.path }?.remote
-        if let url = remote.flatMap(ProjectRef.webURL(forRemote:)) {
-            Button("Open Repo Page (\(url.host ?? "web"))") { NSWorkspace.shared.open(url) }
-        } else {
-            Button("No Git Remote") {}.disabled(true)
-        }
-        if let remote {
-            let tag = Manifest.tags[remote]
-            Menu("Run Jobs On" + (tag.map { " (\($0))" } ?? "")) {
-                Button("auto — the executor") { Manifest.setRunOn(remote: remote, tag: nil) }
-                ForEach(Manifest.machines, id: \.self) { m in Button(m) { Manifest.setRunOn(remote: remote, tag: m) } }
-                Button("cloud — the Claude app, not Knife") { Manifest.setRunOn(remote: remote, tag: "cloud") }
-            }
-        }
+        ProjectRow.links(p, local: local)
     }
 
     /// New tab in `dir` with one agent, or several debating until they agree.
     @ViewBuilder
-    private func agentMenu(_ dir: String) -> some View {
+    fileprivate static func agentMenu(_ dir: String) -> some View {
         Menu("Open Agent Here") { agentMenuItems(dir) }
     }
 
     @ViewBuilder
-    private func agentMenuItems(_ dir: String) -> some View {
+    fileprivate static func agentMenuItems(_ dir: String) -> some View {
         ForEach(Agent.allCases, id: \.self) { a in
             Button(a.label) { AppModel.shared.openAgents([a], in: dir) }
         }
@@ -304,11 +428,6 @@ struct SidebarView: View {
         Button("Sign-in & Plans…") { AgentAccountsWindow.shared.show() }
     }
 
-    private func reload() {
-        let (local, remote) = Manifest.sidebarProjects()
-        projects = local; elsewhere = remote
-    }
-
     private var filtered: [Project] { filter(projects) }
     private var filteredElsewhere: [Project] { filter(elsewhere) }
 
@@ -318,14 +437,771 @@ struct SidebarView: View {
         return list.filter { $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q) }
     }
 
-    private func open(project p: Project) {
-        Projects.touch(p.path)
-        controller.addTab(TabOptions(cwd: p.path, cmd: "claude", title: p.name, restoreCmd: "claude -c"))
-        query = ""
-        searchFocused = false
-        reload()
+    private func tabRow(_ tab: TabModel, groupName: String, indent: CGFloat) -> some View {
+        TabRow(tab: tab, active: tab.id == controller.activeId, groupName: groupName, indent: indent,
+               activate: { controller.activate(tab.id) },
+               close: { controller.closeTab(tab.id) },
+               rename: { startTabRename(tab) })
+            .opacity(drag == .tab(tab.id) ? 0.4 : 1.0)
+            .onDrag {
+                let id = tab.id
+                // Deferred: writing state inside onDrag re-renders the row while
+                // AppKit is opening the drag session, which cancels it.
+                DispatchQueue.main.async { drag = .tab(id) }
+                return NSItemProvider(object: String(id) as NSString)
+            }
+            .onDrop(of: [.text], delegate: TabReorderDrop(
+                targetId: tab.id, drag: $drag, controller: controller,
+                sameGroup: sameShownGroup, end: endDrag))
+            .contextMenu {
+                TabAgentMenu(tab: tab)
+                if tab.opts.guest == nil {
+                    Button("Invite to Session…") { Collab.shared.invite(tab) }
+                } else {
+                    Button(tab.opts.machine.map { "Close on \($0)" } ?? "Leave Session") { controller.closeTab(tab.id) }
+                }
+            }
     }
 
+    /// Whether two tabs are drawn in the same repo group under the same tier (frozen while the
+    /// pointer is over the tab list, live otherwise). Drags compare this, so they match what's on screen.
+    private func sameShownGroup(_ a: Int, _ b: Int) -> Bool {
+        controller.tabSections.contains { $0.ids.contains(a) && $0.ids.contains(b) }
+    }
+
+    /// "active 10" / "dormant 5", the status groups' header from before repo grouping.
+    private func tabTierHeader(_ tier: TabTierSection, folded: Bool) -> some View {
+        HStack(spacing: 4) {
+            Text(tier.tier.rawValue)
+                .foregroundStyle(Color.secondary)
+            Text(folded ? "▸ \(tier.count)" : "\(tier.count)").foregroundStyle(.tertiary)
+            Spacer(minLength: 0)
+            if folded { foldedStatus(tier.urgency) }
+        }
+        .font(ui(10))
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
+        .contentShape(Rectangle())
+        .onTapGesture { foldedTabGroupsRaw = TabGroups.toggledFold(tier.tier.foldKey, in: foldedTabGroupsRaw) }
+    }
+
+    /// A folded header still says when a tab inside wants you: the needs-input dot and word,
+    /// else the working dot.
+    @ViewBuilder
+    private func foldedStatus(_ urgency: TabUrgency) -> some View {
+        if urgency != .none {
+            Circle()
+                .fill(urgency == .needsInput ? theme.attentionColor : theme.accentColor)
+                .frame(width: 6, height: 6)
+            if urgency == .needsInput {
+                Text("needs input").font(ui(9)).foregroundStyle(theme.attentionColor)
+            }
+        }
+    }
+
+    /// The repo's name and how many tabs it has, one step in under its tier's header.
+    private func tabGroupHeader(_ section: TabSection, folded: Bool, indent: CGFloat) -> some View {
+        HStack(spacing: 4) {
+            Text(section.group.name)
+                .foregroundStyle(Color.secondary)
+                .lineLimit(1).truncationMode(.tail)
+            Text(folded ? "▸ \(section.ids.count)" : "\(section.ids.count)").foregroundStyle(.tertiary)
+            Spacer(minLength: 0)
+            if folded { foldedStatus(section.urgency) }
+            // always laid out, shown on hover: the header never changes size under the pointer
+            let hovered = hoverTabGroup == section.id
+            Button { newSession(in: section) } label: { Text("+").font(ui(12)).frame(height: 11) }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .help("new claude session in \(section.group.name)")
+                .opacity(hovered ? 1 : 0)
+                .allowsHitTesting(hovered)
+        }
+        .font(ui(10))
+        .padding(.leading, 10 + indent).padding(.trailing, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            if inside { hoverTabGroup = section.id } else if hoverTabGroup == section.id { hoverTabGroup = nil }
+        }
+        .onTapGesture { foldedTabGroupsRaw = TabGroups.toggledFold(section.id, in: foldedTabGroupsRaw) }
+    }
+
+    /// A group's "+": a fresh claude at the root of the repo (or in the folder, for a group that
+    /// isn't one). A repo group can span clones, so it's the root of its most recently used tab's.
+    private func newSession(in section: TabSection) {
+        let recent = controller.tabs.filter { section.ids.contains($0.id) }
+            .max { ($0.lastActivity ?? .distantPast) < ($1.lastActivity ?? .distantPast) }
+        let dir = (recent?.currentCwd ?? recent?.opts.cwd).map { Repos.locate($0)?.root ?? $0 }
+        if let dir { Projects.touch(dir) }
+        controller.addTab(TabOptions(cwd: dir, cmd: "claude", title: section.group.key == "shell" ? nil : section.group.name,
+                                     restoreCmd: "claude -c", lastActivity: Date()))
+    }
+
+    private func projects(in section: ProjectSection) -> [Project] {
+        sectioned.first { $0.0 == section }?.1 ?? []
+    }
+
+    /// `expand`: the row's disclosure; nil leaves it off (search results).
+    private func projectRow(_ p: Project, depth: Int = 0, expand: (() -> Void)? = nil) -> some View {
+        ProjectRow(project: p, starred: meta.byPath[p.path]?.starred ?? false,
+                   flagged: meta.byPath[p.path]?.flagged,
+                   indent: Self.indent(depth),
+                   folder: meta.tree?.place[p.path].flatMap { meta.tree?.folder($0)?.name },
+                   expanded: expand != nil && isExpanded(p.path),
+                   toggleExpand: expand,
+                   open: { open(project: p) },
+                   openChat: { open(project: p, cmd: $0) },
+                   toggleStar: { toggleStar(p) },
+                   toggleFlag: { toggleFlag(p) },
+                   move: { move(p, to: $0) },
+                   rename: { renameText = p.name; renaming = p },
+                   unfile: { saveTree { $0.file(p.path, into: nil) } })
+    }
+
+    /// A project in its section (or one of the section's folders), draggable, with its recent
+    /// chats under it when expanded. One unit in the list, so the chats travel with a dragged
+    /// project; only the project row itself is a drag source and a place to drop beside.
+    private func sectionRow(_ p: Project, in section: ProjectSection, depth: Int) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            projectRow(p, depth: depth, expand: { toggleExpanded(p.path) })
+                .onDrag {
+                    let path = p.path
+                    DispatchQueue.main.async { drag = .project(path) }
+                    return NSItemProvider(object: "proj:\(path)" as NSString)
+                }
+                .onDrop(of: [.text], delegate: ProjectRowDrop(
+                    targetPath: p.path, targetSection: section,
+                    drag: $drag,
+                    liveMove: liveMove(_:before:in:),
+                    end: endDrag))
+            if isExpanded(p.path) { chatRows(p, depth: depth + 1) }
+        }
+        .opacity(drag == .project(p.path) || draggedFolderHolds(tree.folder(of: p.path, in: section)) ? 0.4 : 1.0)
+    }
+
+    /// An expanded project's recent chats. Nothing until the first read lands — better than a
+    /// "no chats yet" that flips to a list. A drop here only ends the drag, like anywhere else.
+    @ViewBuilder
+    private func chatRows(_ p: Project, depth: Int) -> some View {
+        if let list = chats[p.path] {
+            VStack(alignment: .leading, spacing: 1) {
+                if list.isEmpty {
+                    Text("no chats yet").font(ui(11)).foregroundStyle(.tertiary)
+                        .padding(.leading, 10 + Self.indent(depth)).padding(.trailing, 10).padding(.vertical, 3)
+                }
+                ForEach(list) { c in
+                    ChatRow(chat: c, isOpen: AppModel.shared.tab(session: c.id) != nil, indent: Self.indent(depth),
+                            resume: { ProjectChatsMenu.resume(c.id) { open(project: p, cmd: $0) } })
+                }
+            }
+            .contentShape(Rectangle())
+            .onDrop(of: [.text], delegate: EndDragDrop(drag: $drag, end: endDrag))
+        }
+    }
+
+    static let chatLimit = 8
+
+    private func isExpanded(_ path: String) -> Bool { ExpandedProjects.parse(expandedRaw).contains(path) }
+
+    private func toggleExpanded(_ path: String) {
+        let opening = !isExpanded(path)
+        expandedRaw = ExpandedProjects.toggled(path, in: expandedRaw)
+        if opening { loadChats([path]) } else { chats[path] = nil }
+    }
+
+    /// No pointer on the sidebar and no drag: rows below may change.
+    private var sidebarIdle: Bool { !pointerInside && drag == nil }
+
+    /// Re-reads the expanded projects' chats. While the pointer is on the sidebar only the ones
+    /// with nothing loaded yet are read: rows never appear, vanish or reorder under it.
+    private func refreshChats() {
+        loadChats(ExpandedProjects.toLoad(expanded: ExpandedProjects.parse(expandedRaw), listed: projects.map(\.path),
+                                          loaded: Set(chats.keys), idle: sidebarIdle))
+    }
+
+    /// Lists and titles the chats off the main thread. A result that lands once the pointer is on
+    /// the sidebar only fills a project that had nothing; the rest wait for the next idle refresh.
+    private func loadChats(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        let limit = Self.chatLimit
+        Task {
+            let loaded = await Task.detached(priority: .userInitiated) {
+                paths.map { ($0, RecentChats.list(cwd: $0, limit: limit)) }
+            }.value
+            for (path, list) in loaded where isExpanded(path) && (sidebarIdle || chats[path] == nil) {
+                if chats[path] != list { chats[path] = list }
+            }
+        }
+    }
+
+    private static func indent(_ depth: Int) -> CGFloat { CGFloat(depth) * 12 }
+    /// Fixed so a folder dragged over one can tell its top, middle and bottom apart.
+    static let folderRowHeight: CGFloat = 21
+
+    private func folderHeader(_ f: SidebarFolder, depth: Int, count: Int) -> some View {
+        let shut = isFolderCollapsed(f.id)
+        return HStack(spacing: 6) {
+            Text(shut ? "▸" : "▾").font(ui(10)).foregroundStyle(.tertiary).frame(width: 14)
+            Text(f.name).font(ui(11)).foregroundStyle(.secondary).lineLimit(1)
+            if shut { Text("\(count)").font(ui(10)).foregroundStyle(.tertiary) }
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 10 + Self.indent(depth)).padding(.trailing, 10)
+        .frame(height: Self.folderRowHeight)
+        // drop feedback draws over the row, never beside it: nothing reflows mid-drag
+        .background(folderSpot == .into(f.id) ? theme.accentColor.opacity(0.15) : Color.clear)
+        .overlay(alignment: .top) {
+            if folderSpot == .before(f.id) { Rectangle().fill(theme.accentColor).frame(height: 2) }
+        }
+        .overlay(alignment: .bottom) {
+            if folderSpot == .after(f.id) { Rectangle().fill(theme.accentColor).frame(height: 2) }
+        }
+        .opacity(draggedFolderHolds(f.id) ? 0.4 : 1.0)
+        .contentShape(Rectangle())
+        .onTapGesture { toggleFolder(f.id) }
+        .contextMenu {
+            Button("new folder") { startNaming(.new(f.section, parent: f.id)) }
+            Button("rename…") { startNaming(.rename(f)) }
+            Button("delete “\(f.name)”") { deleteFolder(f.id) }
+        }
+        .help("a sidebar folder — drag projects onto it; drag it to reorder or nest")
+        .onDrag {
+            let id = f.id
+            DispatchQueue.main.async { drag = .folder(id) }
+            return NSItemProvider(object: "folder:\(id)" as NSString)
+        }
+        .onDrop(of: [.text], delegate: FolderDrop(
+            folder: f, open: !shut, drag: $drag, spot: $folderSpot,
+            canMove: tree.canMove(_:to:),
+            fileInto: liveMove(_:intoFolder:),
+            end: endDrag))
+    }
+
+    /// The folder being dragged is `id` or holds it, so it dims with the rest of what's moving.
+    private func draggedFolderHolds(_ id: String?) -> Bool {
+        guard case .folder(let dragged) = drag, let id else { return false }
+        return tree.isInside(id, dragged)
+    }
+
+    /// Adding and removing folders from disk: the project list's own right-click and each
+    /// section's. Only folders added here can be removed; the built-in code roots can't.
+    @ViewBuilder
+    private var rootsMenu: some View {
+        Button("add folder from disk…", action: addRoot)
+        let roots = meta.roots ?? []
+        if !roots.isEmpty { Divider() }
+        ForEach(roots, id: \.self) { r in
+            Button("remove “\(rootLabel(r, among: roots))” from sidebar") { removeRoot(r) }
+        }
+    }
+
+    private func rootLabel(_ r: String, among roots: [String]) -> String {
+        let name = (r as NSString).lastPathComponent
+        let twins = roots.filter { ($0 as NSString).lastPathComponent == name }.count
+        return twins > 1 ? (r as NSString).abbreviatingWithTildeInPath : name
+    }
+
+    private func sectionHeader(_ section: ProjectSection) -> some View {
+        HStack(spacing: 4) {
+            Text(section == .starred ? "★" : section.rawValue)
+                .foregroundStyle(.secondary)
+            if isCollapsed(section) {
+                Text("▸ \(projects(in: section).count)")
+                    .foregroundStyle(.tertiary)
+            } else if section == .review {
+                Text("\(projects(in: section).count)")
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer(minLength: 0)
+        }
+        .font(ui(10))
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
+        .background(hoverSection == section ? theme.accentColor.opacity(0.15) : Color.clear)
+        .contentShape(Rectangle())
+        .onTapGesture { toggleCollapse(section) }
+        .contextMenu {
+            // review holds projects only while they're flagged; their folders stay in their own section
+            if section != .review {
+                Button("new folder") { startNaming(.new(section, parent: nil)) }
+                Divider()
+            }
+            rootsMenu
+        }
+    }
+
+    private func isFolderCollapsed(_ id: String) -> Bool {
+        collapsedFoldersRaw.split(separator: ",").contains(Substring(id))
+    }
+
+    private func toggleFolder(_ id: String) { setFolder(id, collapsed: !isFolderCollapsed(id)) }
+
+    private func setFolder(_ id: String, collapsed: Bool) {
+        var set = Set(collapsedFoldersRaw.split(separator: ",").map(String.init))
+        if collapsed { set.insert(id) } else { set.remove(id) }
+        collapsedFoldersRaw = set.sorted().joined(separator: ",")
+    }
+
+    private func startNaming(_ n: FolderNaming) {
+        if case .rename(let f) = n { folderNameText = f.name } else { folderNameText = "new folder" }
+        naming = n
+    }
+
+    private func commitFolderName() {
+        guard let n = naming else { return }
+        naming = nil
+        let name = folderNameText.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return }
+        switch n {
+        case .new(let section, let parent):
+            // open the way to it, so the new folder is on screen
+            if isCollapsed(section) { toggleCollapse(section) }
+            if let parent { setFolder(parent, collapsed: false) }
+            saveTree { $0.add(name, in: section, parent: parent) }
+        case .rename(let f):
+            saveTree { $0.rename(f.id, to: name) }
+        }
+    }
+
+    private func deleteFolder(_ id: String) {
+        setFolder(id, collapsed: false) // forget its fold state with it
+        saveTree { $0.delete(id) }
+    }
+
+    /// A change to the saved folders outside a drag: on the saved tree, not the live one.
+    private func saveTree(_ change: (inout FolderTree) -> Void) {
+        var next = Projects.loadMeta()
+        var t = next.tree ?? FolderTree()
+        change(&t)
+        next.tree = t
+        Projects.saveMeta(next)
+        rebuild()
+    }
+
+    private func addRoot() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        panel.prompt = "Add to Sidebar"
+        panel.message = "The projects inside this folder are listed in the sidebar. Nothing in it is changed."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let dir = Projects.canonRoot(url.path)
+        var next = Projects.loadMeta()
+        let listed = (Projects.builtInRoots + (next.roots ?? [])).map(Projects.canonRoot)
+        guard !listed.contains(dir) else { NSSound.beep(); return } // already scanned
+        next.roots = (next.roots ?? []) + [dir]
+        Projects.saveMeta(next)
+        rebuild()
+    }
+
+    /// Forgets the folder; nothing on disk is touched.
+    private func removeRoot(_ root: String) {
+        var next = Projects.loadMeta()
+        next.roots?.removeAll { $0 == root }
+        Projects.saveMeta(next)
+        rebuild()
+    }
+
+    private func isCollapsed(_ section: ProjectSection) -> Bool {
+        collapsedRaw.split(separator: ",").contains(Substring(section.rawValue))
+    }
+
+    private func toggleCollapse(_ section: ProjectSection) {
+        var set = Set(collapsedRaw.split(separator: ",").map(String.init))
+        if !set.insert(section.rawValue).inserted { set.remove(section.rawValue) }
+        collapsedRaw = set.sorted().joined(separator: ",")
+    }
+
+    private func refreshRepo() {
+        let next = controller.activeTab?.currentCwd.flatMap(Repos.key(for:))
+        if next != activeRepo { activeRepo = next }
+    }
+
+    private func rebuild() {
+        meta = Projects.loadMeta()
+        let (local, remote) = Manifest.sidebarProjects()
+        projects = local.map { p in
+            guard let n = meta.byPath[p.path]?.name, !n.isEmpty else { return p }
+            return Project(path: p.path, name: n, t: p.t)
+        }
+        elsewhere = remote
+        sectioned = Projects.sectioned(projects, meta: meta)
+        hasReview = !self.projects(in: .review).isEmpty
+        tree = meta.tree ?? FolderTree()
+        refreshChats()
+    }
+
+    /// The timer's and window focus's rebuild, held off mid-drag: it would reset the live order
+    /// and pull the row you're holding back to where it started. A drag can't outlast the mouse
+    /// button, so one still set with the button up was let go outside the window: end it the
+    /// way any drop ends, keeping what's on screen.
+    private func rebuildIfIdle() {
+        if drag != nil {
+            guard NSEvent.pressedMouseButtons & 1 == 0 else { return }
+            endDrag()
+        }
+        rebuild()
+    }
+
+    private func startTabRename(_ tab: TabModel) {
+        tabNameText = tab.title
+        tabContextText = tab.contextPinned ? (tab.context ?? "") : ""
+        renamingTab = tab
+    }
+
+    /// A typed context sticks until it's cleared; cleared, the terminal's titles take over again.
+    private func commitTabRename() {
+        guard let tab = renamingTab else { return }
+        renamingTab = nil
+        let name = tabNameText.trimmingCharacters(in: .whitespaces)
+        if !name.isEmpty, name != tab.title { tab.title = name; tab.renamed = true }
+        let ctx = tabContextText.trimmingCharacters(in: .whitespaces)
+        if ctx.isEmpty {
+            if tab.contextPinned { tab.context = nil }
+            tab.contextPinned = false
+        } else {
+            tab.context = ctx
+            tab.contextPinned = true
+        }
+        AppModel.shared.tabStateChanged(tab)
+        AppModel.shared.saveSessionSoon()
+    }
+
+    private func commitRename() {
+        guard let p = renaming else { return }
+        var next = meta
+        var saved = next.byPath[p.path] ?? ProjectMeta()
+        let trimmed = renameText.trimmingCharacters(in: .whitespaces)
+        saved.name = (trimmed.isEmpty || trimmed == (p.path as NSString).lastPathComponent) ? nil : trimmed
+        next.byPath[p.path] = saved
+        Projects.saveMeta(next)
+        renaming = nil
+        rebuild()
+    }
+
+    /// A fresh `claude` restores as `claude -c`; `claude -c` and `claude --resume <id>` restore as themselves.
+    private func open(project p: Project, cmd: String = "claude") {
+        Projects.touch(p.path)
+        controller.addTab(TabOptions(cwd: p.path, cmd: cmd, title: p.name, restoreCmd: cmd == "claude" ? "claude -c" : cmd,
+                                     lastActivity: Date()))
+        query = ""
+        searchFocused = false
+        rebuild()
+    }
+
+    private func toggleStar(_ p: Project) {
+        var next = meta
+        var saved = next.byPath[p.path] ?? ProjectMeta()
+        saved.starred.toggle()
+        next.byPath[p.path] = saved
+        Projects.saveMeta(next)
+        rebuild()
+    }
+
+    /// "flag for review" / "done reviewing". Only the flag changes: unflagged, it's back in its
+    /// folder and its place.
+    private func toggleFlag(_ p: Project) {
+        var next = meta
+        next.setFlag(p.path, next.byPath[p.path]?.flagged == nil)
+        Projects.saveMeta(next)
+        rebuild()
+    }
+
+    /// The menu's "move to …": to another section, out of its folder; to its own, left where it is.
+    /// A flagged project's own section is its home, the one it's in when not flagged.
+    private func move(_ p: Project, to section: ProjectSection) {
+        let current = Projects.section(of: p, meta: meta, flag: false)
+        commitDrop(p.path, into: section,
+                   folder: current == section ? tree.folder(of: p.path, in: section) : nil, snapshotOrder: nil)
+    }
+
+    /// Ends whatever drag is in flight by persisting the live order the user can
+    /// already see. Every drop target funnels here, so releasing anywhere in the
+    /// sidebar sticks instead of snapping back on the next rebuild. A folder isn't
+    /// moved live (it would carry its rows across the pointer); it goes to the spot
+    /// marked while hovering, if there was one.
+    private func endDrag() {
+        hoverSection = nil
+        let spot = folderSpot
+        folderSpot = nil
+        switch drag {
+        case .project(let path):
+            if let section = sectioned.first(where: { $0.1.contains { $0.path == path } })?.0 {
+                commitDrop(path, into: section, folder: tree.folder(of: path, in: section),
+                           snapshotOrder: projects(in: section).map(\.path))
+            } else {
+                drag = nil
+            }
+        case .folder(let id):
+            drag = nil
+            if let spot, tree.canMove(id, to: spot) { saveTree { $0.move(id, to: spot) } }
+        default:
+            drag = nil
+        }
+    }
+
+    /// Hovering a section header parks the row at the top of that section's loose
+    /// rows, so a header drop lands where it looks like it will instead of by recency.
+    private func liveMove(_ path: String, into section: ProjectSection) {
+        if section == .review { return liveFlag(path) }
+        liveMove(path, to: section) { $0.place(path, atTopOf: section, order: &$1) }
+    }
+
+    /// Hovering a row takes its place: same folder (or loose), right beside it.
+    private func liveMove(_ path: String, before targetPath: String, in section: ProjectSection) {
+        if section == .review { return liveFlag(path) }
+        liveMove(path, to: section) { $0.place(path, nextTo: targetPath, in: section, order: &$1) }
+    }
+
+    /// Held over review: review is by flag time, not by hand, so a project arriving goes where
+    /// its flag puts it (on top, if it isn't flagged yet) and one already there doesn't move.
+    /// Its folder isn't touched: it waits for the flag to clear.
+    private func liveFlag(_ path: String) {
+        let rows = projects(in: .review)
+        guard !rows.contains(where: { $0.path == path }), let p = projects.first(where: { $0.path == path }) else { return }
+        let order = Projects.reviewOrder(rows + [p], meta: meta).map(\.path)
+        liveMove(path, to: .review) { _, o in o = order }
+    }
+
+    /// Hovering a folder's name files the row at the top of that folder.
+    private func liveMove(_ path: String, intoFolder id: String) {
+        guard let section = tree.folder(id)?.section else { return }
+        liveMove(path, to: section) { $0.place(path, atTopOf: id, order: &$1) }
+    }
+
+    /// Moves a dragged project in what's drawn — `sectioned` and the live `tree` — leaving
+    /// the saving to endDrag. Only writes state that actually changed.
+    private func liveMove(_ path: String, to section: ProjectSection,
+                          _ change: (inout FolderTree, inout [String]) -> Void) {
+        guard let p = projects.first(where: { $0.path == path }),
+              let to = sectioned.firstIndex(where: { $0.0 == section }) else { return }
+        for i in sectioned.indices where i != to && sectioned[i].1.contains(where: { $0.path == path }) {
+            sectioned[i].1.removeAll { $0.path == path }
+        }
+        var order = sectioned[to].1.map(\.path)
+        var next = tree
+        change(&next, &order)
+        if next != tree { tree = next }
+        var byPath = Dictionary(sectioned[to].1.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+        byPath[path] = p
+        let rows = order.compactMap { byPath[$0] }
+        if rows.map(\.path) != sectioned[to].1.map(\.path) { sectioned[to].1 = rows }
+    }
+
+    private func commitDrop(_ path: String, into target: ProjectSection, folder: String?, snapshotOrder: [String]?) {
+        guard let p = projects.first(where: { $0.path == path }) else {
+            drag = nil
+            hoverSection = nil
+            rebuild()
+            return
+        }
+        var next = meta
+        next.drop(p, into: target, folder: folder, order: snapshotOrder)
+        Projects.saveMeta(next)
+        drag = nil
+        hoverSection = nil
+        rebuild()
+    }
+}
+
+private struct ProjectRow: View {
+    let project: Project
+    let starred: Bool
+    var flagged: Date? = nil    // flagged for review, when
+    var indent: CGFloat = 0     // a step per folder it's inside
+    var folder: String? = nil   // the sidebar folder it's filed in, by name
+    var expanded = false        // its recent chats are listed under it
+    var toggleExpand: (() -> Void)? = nil   // nil: no disclosure
+    let open: () -> Void
+    let openChat: (String) -> Void   // a tab in the project running this claude command
+    let toggleStar: () -> Void
+    let toggleFlag: () -> Void
+    let move: (ProjectSection) -> Void
+    let rename: () -> Void
+    let unfile: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if AppModel.shared.theme.user.emoticons {
+                Text(Emoji.forPath(project.path)).font(.system(size: 12))
+            }
+            Text(project.name).font(ui(11)).lineLimit(1)
+            if flagged != nil { Text("⚑").font(ui(9)).foregroundStyle(.secondary).fixedSize() }
+            Spacer(minLength: 0)
+            if hovering {
+                Button(action: toggleStar) {
+                    Text(starred ? "★" : "☆").font(ui(11)).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            // Last, so the star appearing on hover never shifts it. A button of its own: the
+            // click stays here and doesn't reach the row's tap (which opens a new chat).
+            if let toggleExpand, hovering || expanded {
+                Button(action: toggleExpand) {
+                    Text(expanded ? "▾" : "▸").font(ui(11)).foregroundStyle(.secondary)
+                        .frame(width: 12).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(expanded ? "hide recent chats" : "show recent chats")
+            }
+        }
+        .padding(.leading, 10 + indent).padding(.trailing, 10).padding(.vertical, 3)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: open)
+        .onHover { hovering = $0 }
+        .contextMenu {
+            ProjectChatsMenu(path: project.path, newChat: open, openChat: openChat)
+            SidebarView.agentMenu(project.path)
+            Divider()
+            Button(starred ? "unstar" : "star", action: toggleStar)
+            Button(flagged != nil ? "done reviewing" : "flag for review", action: toggleFlag)
+            Button("rename…", action: rename)
+            if let folder { Button("take out of “\(folder)”", action: unfile) }
+            Divider()
+            Button("move to active") { move(.active) }
+            Button("move to dormant") { move(.dormant) }
+            Button("move to archived") { move(.archived) }
+            Divider()
+            Self.links(project, local: true)
+        }
+        .help(flagged.map { project.path + "\nflagged " + Self.ago($0) } ?? project.path)
+    }
+
+    static func ago(_ date: Date) -> String {
+        let age = RecentChats.age(date)
+        return age == "now" ? "just now" : age + " ago"
+    }
+
+    static func links(_ p: Project, local: Bool) -> some View { ProjectLinksMenu(project: p, local: local) }
+}
+
+/// "Open Agent Here" for a tab's current folder. A view of its own, like ProjectLinksMenu below:
+/// reading the shell's cwd then happens when the menu opens, not on every render of every row.
+private struct TabAgentMenu: View {
+    let tab: TabModel
+
+    var body: some View {
+        if let dir = tab.currentCwd ?? tab.opts.cwd { SidebarView.agentMenu(dir) }
+    }
+}
+
+/// Its folder in Finder, its repo's web page (from the git remote; for another Mac's project, the
+/// manifest's). A view of its own for the same reason as ProjectChatsMenu below: the remote lookup
+/// stats .git/config, and inline in the .contextMenu builder that ran per row per sidebar render.
+private struct ProjectLinksMenu: View {
+    let project: Project
+    let local: Bool
+
+    var body: some View {
+        if local {
+            Button("Open Folder in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: project.path)) }
+        }
+        let remote = local ? Manifest.remote(of: project.path) : Manifest.merged.first { $0.path == project.path }?.remote
+        if let url = remote.flatMap(ProjectRef.webURL(forRemote:)) {
+            Button("Open Repo Page (\(url.host ?? "web"))") { NSWorkspace.shared.open(url) }
+        } else {
+            Button("No Git Remote") {}.disabled(true)
+        }
+        // Jobs are the main app's (Knife 2 doesn't sync): from Knife 2 this would rewrite the main
+        // app's ~/.knife/manifest.json with only this account's projects.
+        if let remote, !Instance.isSecondary {
+            let tag = Manifest.tags[remote]
+            Menu("Run Jobs On" + (tag.map { " (\($0))" } ?? "")) {
+                Button("auto — the executor") { Manifest.setRunOn(remote: remote, tag: nil) }
+                ForEach(Manifest.machines, id: \.self) { m in Button(m) { Manifest.setRunOn(remote: remote, tag: m) } }
+                Button("cloud — the Claude app, not Knife") { Manifest.setRunOn(remote: remote, tag: "cloud") }
+            }
+        }
+    }
+}
+
+/// A project's chats at the top of its right-click menu. Its own view because SwiftUI runs a
+/// .contextMenu builder on every render of the row (the sidebar re-renders on a 10 s timer and on
+/// hover), but a view's body inside the menu only when the menu is built, once per right-click —
+/// so the folder listing and title reads happen then, not per row per render.
+private struct ProjectChatsMenu: View {
+    let path: String
+    let newChat: () -> Void
+    let openChat: (String) -> Void
+
+    var body: some View {
+        let chats = RecentChats.list(cwd: path)
+        // a chat already open in a tab is taken to, not opened twice: two tabs on one session talk over each other
+        Button("continue last chat") {
+            if let last = chats.first, let tab = AppModel.shared.tab(session: last.id) { AppModel.shared.reveal(tab) }
+            else { openChat("claude -c") }
+        }
+        .disabled(chats.isEmpty)
+        Menu("resume chat") {
+            if chats.isEmpty { Button("none yet") {}.disabled(true) }
+            ForEach(chats) { c in
+                let label = (c.title.count > 60 ? String(c.title.prefix(59)) + "…" : c.title) + "   " + RecentChats.age(c.modified)
+                Toggle(label, isOn: Binding(get: { AppModel.shared.tab(session: c.id) != nil }, set: { _ in
+                    Self.resume(c.id, open: openChat)
+                }))
+            }
+        }
+        Button("new chat", action: newChat)
+    }
+
+    /// To the tab that has this chat, else a new tab resuming it (`open` gets the command).
+    static func resume(_ id: String, open: (String) -> Void) {
+        if let tab = AppModel.shared.tab(session: id) { AppModel.shared.reveal(tab) }
+        else { open("claude --resume \(id)") }
+    }
+}
+
+/// One of an expanded project's recent chats, under its row: title, ✓ when a tab has it, age.
+private struct ChatRow: View {
+    let chat: RecentChat
+    let isOpen: Bool
+    let indent: CGFloat
+    let resume: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(chat.title).font(ui(11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 0)
+            if isOpen { Text("✓").font(ui(9)).foregroundStyle(.secondary) }
+            Text(RecentChats.age(chat.modified)).font(ui(9)).foregroundStyle(.tertiary)
+        }
+        .padding(.leading, 10 + indent).padding(.trailing, 10).padding(.vertical, 3)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: resume)
+        .contextMenu {
+            Button("open", action: resume)
+            Button("copy session id") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(chat.id, forType: .string)
+            }
+        }
+        .help(chat.title)
+    }
+}
+
+/// What the sidebar is currently dragging. One value rather than two parallel
+/// optionals, so a tab dragged onto a project row (or the reverse) can't be
+/// mistaken for a drag of the target's own kind — both payloads are plain text.
+enum SidebarDrag: Equatable {
+    case tab(Int)
+    case project(String)
+    case folder(String)   // a sidebar folder's id
+}
+
+/// The folder-name alert: a new folder (in a section, or inside another folder) or a rename.
+private enum FolderNaming {
+    case new(ProjectSection, parent: String?)
+    case rename(SidebarFolder)
+
+    var title: String {
+        switch self {
+        case .new: "new folder"
+        case .rename: "rename folder"
+        }
+    }
 }
 
 /// Job request box: routed to a project and run in a job tab (same path as the phone).
@@ -335,7 +1211,7 @@ struct JobBox: View {
     var body: some View {
         Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1).padding(.vertical, 6)
         TextField("ask — routed to a project, run in a job tab", text: $request, axis: .vertical)
-            .textFieldStyle(.plain).font(mono(11)).lineLimit(1...4)
+            .textFieldStyle(.plain).font(ui(11)).lineLimit(1...4)
             .padding(.horizontal, 10).padding(.bottom, 4)
             .onSubmit {
                 let t = request.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -348,18 +1224,152 @@ struct JobBox: View {
 /// Live-reorders sidebar tabs: dragging a row over another swaps them as you go.
 private struct TabReorderDrop: DropDelegate {
     let targetId: Int
-    @Binding var dragging: Int?
+    @Binding var drag: SidebarDrag?
     let controller: KnifeWindowController
+    /// Drags only reorder within the group shown on screen: status isn't something you
+    /// can drop a tab into, and a cross-group move reshuffled the list mid-drag.
+    let sameGroup: (Int, Int) -> Bool
+    let end: () -> Void
 
     func dropEntered(info: DropInfo) {
-        guard let from = dragging, from != targetId else { return }
-        DispatchQueue.main.async { controller.moveTab(from, before: targetId) }
+        guard case .tab(let from) = drag, from != targetId else { return }
+        DispatchQueue.main.async {
+            guard sameGroup(from, targetId) else { return }
+            controller.moveTab(from, before: targetId)
+        }
     }
 
-    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: drag == nil ? .forbidden : .move)
+    }
 
     func performDrop(info: DropInfo) -> Bool {
-        DispatchQueue.main.async { dragging = nil }
+        // Also accepts project drags: releasing over the tab list must commit
+        // them rather than leave the row visually moved but unsaved.
+        DispatchQueue.main.async { end() }
+        return true
+    }
+}
+
+private struct ProjectRowDrop: DropDelegate {
+    let targetPath: String
+    let targetSection: ProjectSection
+    @Binding var drag: SidebarDrag?
+    let liveMove: (String, String, ProjectSection) -> Void
+    let end: () -> Void
+
+    func dropEntered(info: DropInfo) {
+        guard case .project(let from) = drag, from != targetPath else { return }
+        DispatchQueue.main.async { liveMove(from, targetPath, targetSection) }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: drag == nil ? .forbidden : .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        DispatchQueue.main.async { end() }
+        return true
+    }
+}
+
+/// Rows that take no drop of their own (a project's chats): releasing over them still commits
+/// whatever drag is on, and the cursor reads "move" as it does over the rows around them.
+private struct EndDragDrop: DropDelegate {
+    @Binding var drag: SidebarDrag?
+    let end: () -> Void
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: drag == nil ? .forbidden : .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        DispatchQueue.main.async { end() }
+        return true
+    }
+}
+
+private struct ProjectSectionDrop: DropDelegate {
+    let target: ProjectSection
+    @Binding var drag: SidebarDrag?
+    @Binding var hoverSection: ProjectSection?
+    @Binding var folderSpot: FolderSpot?
+    let canMove: (String, FolderSpot) -> Bool
+    let liveMove: (String, ProjectSection) -> Void
+    let end: () -> Void
+
+    func dropEntered(info: DropInfo) {
+        switch drag {
+        case .project(let from):
+            DispatchQueue.main.async {
+                hoverSection = target
+                liveMove(from, target)
+            }
+        case .folder(let id):
+            // to the section's top level — its own section only
+            guard canMove(id, .top(target)) else { return }
+            DispatchQueue.main.async {
+                hoverSection = target
+                folderSpot = .top(target)
+            }
+        default:
+            return
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        DispatchQueue.main.async {
+            if hoverSection == target { hoverSection = nil }
+            if folderSpot == .top(target) { folderSpot = nil }
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: drag == nil ? .forbidden : .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        DispatchQueue.main.async { end() }
+        return true
+    }
+}
+
+/// A sidebar folder's name. A project held over it files into it as you go, like the rows. A
+/// folder held over it only marks where it would land — above, inside, or below when it's
+/// closed — and moves on release: moved live, it would carry its rows across the pointer.
+private struct FolderDrop: DropDelegate {
+    let folder: SidebarFolder
+    let open: Bool
+    @Binding var drag: SidebarDrag?
+    @Binding var spot: FolderSpot?
+    let canMove: (String, FolderSpot) -> Bool
+    let fileInto: (String, String) -> Void
+    let end: () -> Void
+
+    func dropEntered(info: DropInfo) {
+        guard case .project(let path) = drag else { return }
+        DispatchQueue.main.async {
+            spot = .into(folder.id)
+            fileInto(path, folder.id)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        if case .folder(let id) = drag {
+            let want = FolderSpot.over(folder.id, at: Double(info.location.y / SidebarView.folderRowHeight), open: open)
+            let next = canMove(id, want) ? want : nil
+            if next != spot { DispatchQueue.main.async { spot = next } }
+        }
+        return DropProposal(operation: drag == nil ? .forbidden : .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        let mine: [FolderSpot] = [.before(folder.id), .into(folder.id), .after(folder.id)]
+        DispatchQueue.main.async { if let s = spot, mine.contains(s) { spot = nil } }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        DispatchQueue.main.async { end() }
         return true
     }
 }
@@ -374,6 +1384,7 @@ struct FooterBar: View {
     @AppStorage("sidebarCollapsed") private var sidebarCollapsed = false
     @AppStorage("gitPanel") private var gitPanel = false
     @AppStorage("chatView") private var chatView = false
+    @AppStorage("autoClaude") private var autoClaude = true   // see KnifeWindowController.autoClaude
     @State private var hooksOn = HooksInstaller.installed()
     @State private var executor = AppModel.shared.executor
     @State private var ctxScope: String? = nil
@@ -385,8 +1396,9 @@ struct FooterBar: View {
             Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1)
             HStack(spacing: 8) {
                 HStack(spacing: -1) { // segmented: shared borders
-                    btn("terminal", on: !chatView, help: "terminal view  ⌘⌥C") { chatView = false }
-                    btn("chat", on: chatView, help: "chat view  ⌘⌥C") { chatView = true }
+                    btn("terminal", on: !chatView && !controller.showBoard, help: "terminal view  ⌘⌥C") { controller.showBoard = false; chatView = false }
+                    btn("chat", on: chatView && !controller.showBoard, help: "chat view  ⌘⌥C") { controller.showBoard = false; chatView = true }
+                    btn("board", on: controller.showBoard, help: "session board  ⌘⇧B") { controller.showBoard = true }
                 }
                 sep
                 btn("sidebar", on: !sidebarCollapsed, help: "sidebar  ⌘B") { sidebarCollapsed.toggle() }
@@ -412,6 +1424,9 @@ struct FooterBar: View {
                 }
                 sep
                 btn("theme: " + theme.mode.rawValue, help: "cycle auto · light · dark") { theme.cycle() }
+                btn(autoClaude ? "claude on" : "claude off", on: autoClaude,
+                    help: autoClaude ? "new tabs start Claude Code — ⌥⌘T or shift-click “new tab” for a plain shell"
+                                     : "new tabs open a plain shell — click to start Claude Code in them") { autoClaude.toggle() }
                 btn("style: " + theme.user.id, help: "style profile — house: CW&T; plain: no emoticons, no bold, no grey-on-black, 12pt; ghostty: Ghostty colors, JetBrains Mono, Helvetica Now") { theme.cycleUser() }
                 btn(hooksOn ? "alerts on" : "alerts off", on: hooksOn, help: "Claude Code hooks for working/attention alerts") {
                     _ = HooksInstaller.install(); hooksOn = HooksInstaller.installed()
@@ -429,8 +1444,8 @@ struct FooterBar: View {
                 if let tab = controller.activeTab {
                     ModelFoot(tab: tab, paper: Color(nsColor: theme.nsColor(theme.current.background)))
                 }
-                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")")
-                    .font(mono(9)).foregroundStyle(theme.faint).fixedSize()
+                Text("\(Instance.label)v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")")
+                    .font(ui(9)).foregroundStyle(theme.faint).fixedSize()
             }
             .padding(.horizontal, 10).padding(.vertical, 5)
         }
@@ -508,7 +1523,7 @@ private struct ModelFoot: View {
     }
 }
 
-/// Square, 1px-bordered, Space Mono; hover tints, press darkens, `on` inverts (ink fill, paper text).
+/// Square, 1px-bordered, chrome type; hover tints, press darkens, `on` inverts (ink fill, paper text).
 /// `wrap` lets a long label (the chat's question options) wrap instead of staying one line.
 struct FootButtonStyle: ButtonStyle {
     var on = false
@@ -526,7 +1541,7 @@ struct FootButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(mono(10)).lineLimit(wrap ? nil : 1).fixedSize(horizontal: !wrap, vertical: true)
+                .font(ui(10)).lineLimit(wrap ? nil : 1).fixedSize(horizontal: !wrap, vertical: true)
                 .foregroundStyle(on ? paper : Color.primary)
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(on ? Color.primary.opacity(configuration.isPressed ? 0.7 : 0.9)
@@ -542,12 +1557,16 @@ struct TabRow: View {
     @ObservedObject var tab: TabModel
     @ObservedObject var theme = AppModel.shared.theme
     let active: Bool
+    /// The header it's listed under, whose name the label doesn't repeat (TabGroups.label).
+    var groupName: String? = nil
+    var indent: CGFloat = 0     // one step in when nested under active / dormant
     let activate: () -> Void
     let close: () -> Void
+    let rename: () -> Void
     @State private var hovering = false
 
-    private let accent = Color(red: 0xB1 / 255.0, green: 0xA5 / 255.0, blue: 0x7E / 255.0)
-    private let signalOrange = Color(red: 0xE3 / 255.0, green: 0x5A / 255.0, blue: 0x1E / 255.0)
+    private var accent: Color { theme.accentColor }
+    private var signalOrange: Color { theme.attentionColor }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -555,28 +1574,55 @@ struct TabRow: View {
             if theme.user.emoticons {
                 Text(tab.emoji).font(.system(size: 12))
             }
-            Text(tab.title).font(mono(11, bold: active)).lineLimit(1)
+            label.font(ui(11, bold: active)).lineLimit(1).truncationMode(.tail)
                 .foregroundStyle(active ? theme.tabActive : theme.tabInactive)
             Spacer(minLength: 0)
             if tab.opts.guest != nil { Text(tab.opts.machine ?? "shared").font(mono(9)).foregroundStyle(.secondary) }
             if hovering {
                 Button(action: close) {
-                    Text("×").font(mono(11)).foregroundStyle(theme.muted)
+                    Text("×").font(ui(11)).foregroundStyle(theme.muted)
                 }
                 .buttonStyle(.plain)
+            } else if let word = statusWord {
+                Text(word)
+                    .font(ui(9))
+                    .foregroundStyle(tab.status == .needsInput ? signalOrange : Color.secondary)
             }
         }
-        .padding(.horizontal, 10).padding(.vertical, 4)
+        .padding(.leading, 10 + indent).padding(.trailing, 10).padding(.vertical, 4)
         .background(active ? Color.primary.opacity(0.16) : Color.clear)
         .overlay(alignment: .leading) {
             if active { Rectangle().fill(accent).frame(width: 3) }
         }
         .contentShape(Rectangle())
-        .onTapGesture(perform: activate)
+        .onTapGesture {
+            // The second click of a double-click renames; the first already activated, which is harmless.
+            if (NSApp.currentEvent?.clickCount ?? 1) > 1 { rename() } else { activate() }
+        }
         .onHover { hovering = $0 }
+        .help(tab.displayTitle)
+    }
+
+    /// "name | context", one Text so the tail truncates the context and never the name.
+    /// Under a header with the tab's own name, just the context.
+    private var label: Text {
+        let (name, context) = groupName.map { TabGroups.label(title: tab.title, context: tab.context, groupName: $0) }
+            ?? (tab.title, tab.context)
+        guard let c = context else { return Text(name) }
+        return Text(name) + Text(" | " + c).font(ui(11))
+            .foregroundColor(active ? Color.secondary : Color.secondary.opacity(0.6))
     }
 
     private var isPulsing: Bool { tab.working && !tab.attention }
+
+    private var statusWord: String? {
+        switch tab.status {
+        case .idle: nil
+        case .working: "working…"
+        case .ready: "ready"
+        case .needsInput: "needs input"
+        }
+    }
 }
 
 struct ContextPanel: View {
@@ -591,20 +1637,20 @@ struct ContextPanel: View {
         return VStack(alignment: .leading, spacing: 6) {
             Text(scope == "global" ? "loaded into every session"
                  : "loaded by this tab" + (result.cwd.map { " — " + short($0) } ?? ""))
-                .font(mono(10, bold: true))
+                .font(ui(10, bold: true))
             if result.files.isEmpty {
                 Text(scope == "global" ? "no global context files"
                      : (cwd != nil ? "no project context files" : "no shell running in this tab"))
-                    .font(mono(10)).foregroundStyle(theme.muted)
+                    .font(ui(10)).foregroundStyle(theme.muted)
             }
             ForEach(result.files) { f in
                 Button(action: { NSWorkspace.shared.open(URL(fileURLWithPath: f.path)) }) {
                     HStack(spacing: 8) {
-                        Text((f.path as NSString).lastPathComponent).font(mono(10, bold: true))
-                        Text(short((f.path as NSString).deletingLastPathComponent)).font(mono(9)).foregroundStyle(theme.muted).lineLimit(1)
+                        Text((f.path as NSString).lastPathComponent).font(ui(10, bold: true))
+                        Text(short((f.path as NSString).deletingLastPathComponent)).font(ui(9)).foregroundStyle(theme.muted).lineLimit(1)
                         Spacer()
                         Text(f.size < 1024 ? "\(f.size)b" : String(format: "%.1fk", Double(f.size) / 1024))
-                            .font(mono(9)).foregroundStyle(theme.faint)
+                            .font(ui(9)).foregroundStyle(theme.faint)
                     }
                     .contentShape(Rectangle())
                 }

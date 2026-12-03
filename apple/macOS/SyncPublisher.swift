@@ -175,7 +175,7 @@ final class SyncPublisher {
                 defer { order += 1 }
                 guard ids.contains(tab.id), tab.opts.guest == nil else { continue } // guest tabs are someone else's session
                 let cwd = tab.lastReportedCwd ?? tab.opts.cwd
-                snaps.append(TabSnapshot(tabId: tab.id, title: tab.title, emoji: tab.emoji,
+                snaps.append(TabSnapshot(tabId: tab.id, title: tab.displayTitle, emoji: tab.emoji,
                                          cwd: cwd, order: order,
                                          cols: tab.cols, rows: tab.rows,
                                          working: tab.working, attention: tab.attention,
@@ -245,16 +245,18 @@ final class SyncPublisher {
                 if let data = Data(base64Encoded: String(text.dropFirst(CloudSync.imagePrefix.count))),
                    (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil,
                    (try? data.write(to: url)) != nil {
-                    tab.view.paste(url.path + " ")
+                    tab.whenAgentUp { tab.view.paste(url.path + " ") }   // a dormant tab starts its agent first
                 }
                 continue
             }
-            if text.count > 1 && text.hasSuffix("\r") || text == "\r" && tab.view.typing {
-                let line = String(text.dropLast())
-                if line.wholeMatch(of: #/\/(model|effort) \S+/#) != nil { tab.agentCommand(line) } // the phone's model · effort menu
-                else { tab.view.typeLine(line) }   // composer text: typed, not pasted
-            } else {
-                tab.view.send(txt: text)
+            tab.whenAgentUp {   // a dormant tab starts its agent first
+                if text.count > 1 && text.hasSuffix("\r") || text == "\r" && tab.view.typing {
+                    let line = String(text.dropLast())
+                    if line.wholeMatch(of: #/\/(model|effort) \S+/#) != nil { tab.agentCommand(line) } // the phone's model · effort menu
+                    else { tab.view.typeLine(line) }   // composer text: typed, not pasted
+                } else {
+                    tab.view.send(txt: text)
+                }
             }
         }
         // phone asked to open a project → new tab running claude, mirrored back

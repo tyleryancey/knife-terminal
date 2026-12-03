@@ -1,20 +1,19 @@
 import SwiftUI
 import KnifeKit
 
-private func mono(_ size: CGFloat, bold: Bool = false) -> Font {
-    Font.custom(bold ? "Space Mono Bold" : "Space Mono", size: size)
-}
-
-let knifeAccent = Color(red: 0xB1 / 255.0, green: 0xA5 / 255.0, blue: 0x7E / 255.0)
-let knifeOrange = Color(red: 0xE3 / 255.0, green: 0x5A / 255.0, blue: 0x1E / 255.0)
-
 struct SessionListView: View {
     @EnvironmentObject var store: MirrorStore
+    @Environment(\.colorScheme) private var scheme
+    private var theme: TermTheme { .current(scheme) }
     @State private var query = ""
     @State private var selected: String?   // the open session; drives the push (stack) or the detail column (split)
     @State private var landscape = false
     @State private var columns = NavigationSplitViewVisibility.all
     @Environment(\.horizontalSizeClass) private var hSize
+    /// tab id → one line of what it last said; rebuilt after each sync, not per row,
+    /// so scrolling never decodes a transcript.
+    @State private var snippets: [String: String] = [:]
+    @AppStorage("knife.pushAlerts") private var pushAlerts = false
     @State private var request = ""
 
     private var q: String { query.trimmingCharacters(in: .whitespaces).lowercased() }
@@ -29,6 +28,23 @@ struct SessionListView: View {
         let closed = store.projects.filter { p in !store.tabs.contains { $0.cwd == p.path } }
         guard !q.isEmpty else { return closed }
         return closed.filter { $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q) }
+    }
+
+    // ─── Grouping: the sessions that want you, first ───
+
+    private enum Group: String, CaseIterable {
+        case needsInput = "needs input", working = "working", idle = "idle"
+    }
+
+    private func group(of tab: MirroredTab) -> Group {
+        tab.attention ? .needsInput : (tab.working ? .working : .idle)
+    }
+
+    private var grouped: [(Group, [MirroredTab])] {
+        Group.allCases.compactMap { g in
+            let rows = filteredTabs.filter { group(of: $0) == g }
+            return rows.isEmpty ? nil : (g, rows)
+        }
     }
 
     private var syncStatus: String {
@@ -52,7 +68,7 @@ struct SessionListView: View {
                             ProgressView().controlSize(.small)
                         } else {
                             Button { store.postJob(request); request = "" } label: {
-                                Text("send").font(mono(11, bold: true)).foregroundStyle(request.isEmpty ? .secondary : knifeAccent)
+                                Text("send").font(mono(11, bold: true)).foregroundStyle(request.isEmpty ? .secondary : theme.accent.color)
                             }
                             .buttonStyle(.plain).disabled(request.isEmpty)
                         }
@@ -60,32 +76,44 @@ struct SessionListView: View {
                     .padding(.vertical, 2)
                     .listRowSeparator(.hidden)
                 } header: {
-                    Text("ask — routed to a project, run on the executor").font(mono(10)).foregroundStyle(.secondary)
+                    Text("ask — routed to a project, run on your Mac").font(ui(12)).foregroundStyle(.secondary)
                 }
-                Section {
-                    if store.tabs.isEmpty {
+                if store.tabs.isEmpty {
+                    Section {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("no live sessions").font(mono(13)).foregroundStyle(.secondary)
-                            Text("open Knife Terminal on your Mac").font(mono(11)).foregroundStyle(.tertiary)
+                            Text("no live sessions").font(ui(15)).foregroundStyle(.secondary)
+                            Text("open Knife Terminal on your Mac").font(ui(13)).foregroundStyle(.tertiary)
                         }
                         .padding(.vertical, 4)
                         .listRowSeparator(.hidden)
-                    } else {
-                        ForEach(filteredTabs) { tab in
-                            NavigationLink(value: tab.id) {
-                                SessionRow(tab: tab, machine: store.machines.count > 1 ? TabIds.machine(of: tab.tabId, among: store.machines) : nil)
-                            }
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    store.closeTab(tab)
-                                } label: {
-                                    Text(tab.share == nil ? "close" : "leave").font(mono(11))
+                    } header: {
+                        Text("sessions").font(ui(12)).foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(grouped, id: \.0) { group, rows in
+                        Section {
+                            ForEach(rows) { tab in
+                                NavigationLink(value: tab.id) {
+                                    SessionRow(tab: tab, snippet: snippets[tab.id],
+                                               machine: store.machines.count > 1 ? TabIds.machine(of: tab.tabId, among: store.machines) : nil)
+                                }
+                                .swipeActions(edge: .trailing) {
+                                    Button(role: .destructive) {
+                                        store.closeTab(tab)
+                                    } label: {
+                                        Text(tab.share == nil ? "close" : "leave").font(ui(13))
+                                    }
                                 }
                             }
+                        } header: {
+                            HStack(spacing: 5) {
+                                Text(group.rawValue)
+                                    .foregroundStyle(group == .needsInput ? theme.attention.color : Color.secondary)
+                                Text("\(rows.count)").foregroundStyle(.tertiary)
+                            }
+                            .font(ui(12))
                         }
                     }
-                } header: {
-                    Text("sessions").font(mono(10)).foregroundStyle(.secondary)
                 }
                 if !closedProjects.isEmpty {
                     Section {
@@ -95,17 +123,25 @@ struct SessionListView: View {
                                        setRunOn: { tag in store.setRunOn(p, tag) })
                         }
                     } header: {
-                        Text("projects — tap to open on the Mac (Claude, or Codex via open ▾)").font(mono(10)).foregroundStyle(.secondary)
+                        Text("projects").font(ui(12)).foregroundStyle(.secondary)
+                    } footer: {
+                        Text("tap to open on your Mac").font(ui(11)).foregroundStyle(.tertiary)
                     }
                 }
                 Section {
+                    Toggle(isOn: $pushAlerts) {
+                        Text("push when a session needs you").font(ui(13))
+                    }
+                    .tint(theme.accent.color)
+                    .onChange(of: pushAlerts) { _, on in store.setAlerts(on) }
+                }
+                Section {
                     VStack(spacing: 6) {
-                        Text(syncStatus).font(mono(10))
-                            .foregroundStyle(store.syncError == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(knifeOrange))
+                        Text(syncStatus).font(ui(12))
+                            .foregroundStyle(store.syncError == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(theme.attention.color))
                             .multilineTextAlignment(.center)
-                        Text(Brand.idLabel).font(mono(10)).foregroundStyle(.tertiary)
                         Link("cwandt.com", destination: URL(string: "https://cwandt.com")!)
-                            .font(mono(10)).foregroundStyle(knifeAccent)
+                            .font(ui(12)).foregroundStyle(theme.accent.color)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 24)
@@ -113,14 +149,21 @@ struct SessionListView: View {
                 }
             }
             .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(theme.background.color)
+            .toolbarBackground(theme.background.color, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "search sessions + projects")
             .navigationTitle("Knife Terminal")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Text("Knife Terminal").font(ui(15, bold: true))
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Task { await store.refresh() }
-                    } label: { Text("sync").font(mono(11)) }
+                    } label: { Text("sync").font(ui(13)) }
                 }
                 .inVerticalBar()
             }
@@ -141,11 +184,31 @@ struct SessionListView: View {
             Color.clear.ignoresSafeArea()
                 .onGeometryChange(for: Bool.self) { $0.size.width > $0.size.height } action: { landscape = $0 }
         }
+        .tint(theme.accent.color)
         .onAppear {
+            rebuildSnippets()
             if DemoData.enabled, DemoData.openFirstTab, let first = DemoData.tabs.first {
                 selected = first.id
             }
         }
+        .onChange(of: store.lastSync) { _, _ in rebuildSnippets() }
+    }
+
+    /// The last thing each session said — Claude's newest reply, or the tool it
+    /// is running if it hasn't spoken since.
+    private func rebuildSnippets() {
+        var out: [String: String] = [:]
+        for tab in store.tabs {
+            guard let msgs = ChatTranscript.decode(tab.chat),
+                  let last = msgs.last(where: { $0.kind == .assistant || $0.kind == .tool })
+            else { continue }
+            let flat = last.text
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !flat.isEmpty else { continue }
+            out[tab.id] = last.kind == .tool ? "› " + flat : flat
+        }
+        snippets = out
     }
 }
 
@@ -188,6 +251,8 @@ struct ProjectRow: View {
     let pending: Bool
     let machines: [String]
     let open: (String) -> Void   // "claude" | "codex"
+    @Environment(\.colorScheme) private var scheme
+    private var theme: TermTheme { .current(scheme) }
     let setRunOn: (String?) -> Void   // machine | "cloud" | nil = the executor
 
     private var cloud: Bool { project.runOn == "cloud" }
@@ -195,9 +260,9 @@ struct ProjectRow: View {
     var body: some View {
         HStack(spacing: 8) {
             Text(Emoji.forPath(project.path))
-            Text(project.name).font(mono(13)).lineLimit(1)
-            if let w = project.runOn { Text(w).font(mono(10)).foregroundStyle(.secondary).lineLimit(1) }
-            Spacer()
+            Text(project.name).font(ui(15)).lineLimit(2)
+            if let w = project.runOn { Text(w).font(ui(11)).foregroundStyle(.secondary).lineLimit(1) }
+            Spacer(minLength: 8)
             if pending {
                 ProgressView().controlSize(.small)
             } else {
@@ -212,7 +277,7 @@ struct ProjectRow: View {
                         Button("cloud — the Claude app, not Knife") { setRunOn("cloud") }
                     }
                 } label: {
-                    Text(cloud ? "cloud ▾" : "open ▾").font(mono(11)).foregroundStyle(knifeAccent)
+                    Text(cloud ? "cloud ▾" : "open ▾").font(ui(13)).foregroundStyle(theme.accent.color)
                 }
             }
         }
@@ -224,31 +289,38 @@ struct ProjectRow: View {
 
 struct SessionRow: View {
     let tab: MirroredTab
+    let snippet: String?
     var machine: String? = nil   // which Mac runs it, when there is more than one
     @State private var pulse = false
+    @Environment(\.colorScheme) private var scheme
+    private var theme: TermTheme { .current(scheme) }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
             Circle()
-                .fill(tab.attention ? knifeOrange : (tab.working ? knifeAccent : .clear))
+                .fill(tab.attention ? theme.attention.color : (tab.working ? theme.accent.color : .clear))
                 .frame(width: 7, height: 7)
+                .padding(.top, 6)
                 .opacity(isPulsing && pulse ? 0.25 : 1)
                 .animation(isPulsing ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : .default, value: pulse)
                 .onAppear { pulse = isPulsing }
                 .onChange(of: isPulsing) { _, now in pulse = now }
             Text(tab.emoji)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(tab.title).font(mono(13, bold: tab.attention)).lineLimit(1)
+            VStack(alignment: .leading, spacing: 3) {
+                // Titles run long ("✳ Website interactivity and launch dates") — two
+                // lines rather than a cut-off one; the group header carries the status.
+                Text(tab.title).font(ui(15, bold: tab.attention)).lineLimit(2)
+                if tab.share != nil { Text("shared with you").font(ui(11)).foregroundStyle(theme.accent.color) }
+                if let snippet {
+                    Text(snippet).font(ui(12)).foregroundStyle(.secondary).lineLimit(2)
+                }
                 HStack(spacing: 6) {
-                    if tab.share != nil { Text("shared with you").font(mono(10)).foregroundStyle(knifeAccent) }
-                    if tab.attention { Text("waiting for you").font(mono(10)).foregroundStyle(knifeOrange) }
-                    else if tab.working { Text("working").font(mono(10)).foregroundStyle(.secondary) }
-                    Text(relative(tab.updatedAt)).font(mono(10)).foregroundStyle(.tertiary)
-                    if let machine, tab.share == nil { Text(machine).font(mono(10)).foregroundStyle(.tertiary) }
+                    Text(relative(tab.updatedAt)).font(ui(11)).foregroundStyle(.tertiary)
+                    if let machine, tab.share == nil { Text(machine).font(ui(11)).foregroundStyle(.tertiary) }
                 }
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
     }
 
     private var isPulsing: Bool { tab.working && !tab.attention }

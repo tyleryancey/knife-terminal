@@ -3,7 +3,7 @@ import KnifeKit
 
 /// Reads a tab's agent session transcript so the chat view and the phone can render
 /// the conversation instead of the raw screen. Claude Code writes one JSONL per
-/// session under ~/.claude/projects/<cwd-slug>/; Codex CLI under
+/// session under ClaudeProjects.dir(for: cwd); Codex CLI under
 /// ~/.codex/sessions/Y/M/D/ with the cwd in the first line. A tab's hooks report
 /// its exact transcript (TabModel.transcriptPath); without one, the newest
 /// transcript for the cwd that no other tab has claimed is what the tab is doing.
@@ -76,8 +76,14 @@ enum TranscriptReader {
         }
         c.used = Date()
         cache[path] = c
-        // ponytail: keeps the 16 most recently read sessions' messages in memory; fine for a tab count
-        if cache.count > 16, let old = cache.min(by: { $0.value.used < $1.value.used })?.key { cache[old] = nil }
+        // Past 16 sessions, drop the least recent — but never one read in the last minute. The board
+        // reads every open tab every 2 s; a plain LRU smaller than that set evicted each session just
+        // before its next read, so every pass re-parsed every transcript from byte 0 (22 tabs ≈ 560 MB)
+        // and the board never filled.
+        let fresh = Date().addingTimeInterval(-60)
+        while cache.count > 16, let old = cache.min(by: { $0.value.used < $1.value.used }), old.value.used < fresh {
+            cache[old.key] = nil
+        }
         return c.parser.messages
     }
 
@@ -86,8 +92,7 @@ enum TranscriptReader {
     }
 
     private static func newestClaude(_ cwd: String, _ claimed: Set<String>) -> Found? {
-        let slug = String(cwd.map { $0.isLetter || $0.isNumber ? $0 : "-" })
-        let dir = NSHomeDirectory() + "/.claude/projects/" + slug
+        let dir = ClaudeProjects.dir(for: cwd)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return nil }
         var newest: Found?
         for name in names where name.hasSuffix(".jsonl") {

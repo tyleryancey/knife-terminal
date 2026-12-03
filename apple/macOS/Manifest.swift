@@ -122,8 +122,10 @@ enum Manifest {
         guard let m = (try? FileManager.default.attributesOfItem(atPath: path + "/.git/config"))?[.modificationDate] as? Date
         else { return nil } // not a repo (or a worktree, whose .git is a file)
         if let c = remoteCache[path], c.mtime == m { return c.remote }
-        // Read straight from the file: this runs on the main thread for every sidebar
-        // project, and `git remote get-url` through a login shell was one process each.
+        // Read straight from the file, never shell out: this runs on the main thread for every
+        // sidebar project, including inside SwiftUI view bodies (every project row's context menu),
+        // where Process.waitUntilExit spins the run loop and re-enters the SwiftUI update cycle,
+        // a segfault (crash reports 2026-11-03); `git remote get-url` was also one process each.
         // ponytail: no url.insteadOf rewriting or include files; go back to git if a repo needs them
         let r = (try? String(contentsOfFile: path + "/.git/config", encoding: .utf8)).flatMap(originURL(inConfig:))
         remoteCache[path] = (m, r)

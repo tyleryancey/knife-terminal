@@ -4,18 +4,20 @@ import KnifeKit
 import PhotosUI
 import Speech
 
-private func mono(_ size: CGFloat, bold: Bool = false) -> Font {
-    Font.custom(bold ? "Space Mono Bold" : "Space Mono", size: size)
-}
-
 struct SessionDetailView: View {
     let tabRecordName: String
     @EnvironmentObject var store: MirrorStore
     @Environment(\.colorScheme) private var scheme
+    private var theme: TermTheme { .current(scheme) }
     @State private var compose = Compose()
     @State private var showTerminal = false
     @State private var verticalBar = false // the Duo cover screen's trailing bar is there
     @State private var showUsage = false
+    @State private var expandedTools: Set<String> = []
+    @AppStorage("knife.mirrorSize") private var mirrorSize: Double = 12
+    /// Wrapped to the phone, or the Mac's screen at its real width — pan and
+    /// pinch instead of reflowing, so nothing is squeezed out of the picture.
+    @AppStorage("knife.mirrorWrap") private var mirrorWrap = true
 
     private var tab: MirroredTab? { store.tabs.first { $0.id == tabRecordName } }
     private var messages: [ChatMessage] { tab.flatMap { ChatTranscript.decode($0.chat) } ?? [] }
@@ -50,10 +52,25 @@ struct SessionDetailView: View {
                 Image(systemName: showTerminal ? "text.bubble" : "apple.terminal").font(.system(size: 13))
             }
         }
+        if showTerminal || !hasChat { // the mirror is showing: how it's laid out and how big
+            Menu {
+                Picker("layout", selection: $mirrorWrap) {
+                    Text("wrap to phone").tag(true)
+                    Text("actual size — pinch + pan").tag(false)
+                }
+                Picker("text size", selection: $mirrorSize) {
+                    Text("small").tag(9.0)
+                    Text("medium").tag(12.0)
+                    Text("large").tag(15.0)
+                }
+            } label: {
+                Image(systemName: "textformat.size").font(.system(size: 13))
+            }
+        }
         Button { showUsage = true } label: {
             Image(systemName: "gauge.with.needle").font(.system(size: 13))
         }
-        Button { Task { await store.refresh() } } label: { Text("sync").font(mono(11)) }
+        Button { Task { await store.refresh() } } label: { Text("sync").font(ui(13)) }
     }
 
     var body: some View {
@@ -66,12 +83,14 @@ struct SessionDetailView: View {
                     chatView(tab, msgs)
                 }
             } else {
-                Text("session closed on the Mac").font(mono(12)).foregroundStyle(.secondary)
+                Text("session closed on the Mac").font(ui(14)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .navigationTitle(tab.map { "\($0.emoji) \($0.title)" } ?? "")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(theme.background.color, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
             compose.key = "draft." + tabRecordName
             if let tab { store.markSeen(tab) }
@@ -85,6 +104,15 @@ struct SessionDetailView: View {
         }
         .toolbar {
             if let tab {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 0) {
+                        Text("\(tab.emoji) \(tab.title)").font(ui(14, bold: true))
+                            .lineLimit(1).truncationMode(.middle)
+                        if let folder = tab.cwd.map({ ($0 as NSString).lastPathComponent }), !folder.isEmpty {
+                            Text(folder).font(ui(10)).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                }
                 // iPhone Duo cover screen: separate items, so each one moves into the vertical bar
                 // down the trailing edge. Elsewhere one tight HStack — separate items sit ~60pt
                 // wider in the top bar and truncate the title.
@@ -114,10 +142,10 @@ struct SessionDetailView: View {
     private var usageSheet: some View {
         let bars = usageBars
         return VStack(alignment: .leading, spacing: 18) {
-            Text("usage").font(mono(13, bold: true))
+            Text("usage").font(ui(15, bold: true))
             if bars.isEmpty {
                 Text("no usage bars on screen right now")
-                    .font(mono(11)).foregroundStyle(.secondary)
+                    .font(ui(13)).foregroundStyle(.secondary)
             } else {
                 ForEach(bars) { bar in usageRow(bar) }
             }
@@ -131,10 +159,10 @@ struct SessionDetailView: View {
     private func usageRow(_ bar: UsageBar) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(bar.title).font(mono(11))
+                Text(bar.title).font(ui(13))
                 Spacer()
                 if let reset = bar.reset {
-                    Text("resets in \(reset)").font(mono(10)).foregroundStyle(.secondary)
+                    Text("resets in \(reset)").font(ui(12)).foregroundStyle(.secondary)
                 }
             }
             HStack(spacing: 8) {
@@ -143,11 +171,11 @@ struct SessionDetailView: View {
                     .overlay(alignment: .leading) {
                         GeometryReader { g in
                             Capsule()
-                                .fill(bar.pct >= 90 ? knifeOrange : knifeAccent)
+                                .fill(bar.pct >= 90 ? theme.attention.color : theme.accent.color)
                                 .frame(width: max(8, g.size.width * CGFloat(bar.pct) / 100))
                         }
                     }
-                Text("\(bar.pct)%").font(mono(11, bold: true))
+                Text("\(bar.pct)%").font(ui(13, bold: true))
                     .frame(width: 40, alignment: .trailing)
             }
         }
@@ -170,6 +198,7 @@ struct SessionDetailView: View {
                     }
                     .padding(.horizontal, 14).padding(.vertical, 12)
                 }
+                .background(theme.background.color)
                 .scrollDismissesKeyboard(.interactively)
                 .defaultScrollAnchor(.bottom)
                 .onChange(of: shown.last?.id ?? "") { // next runloop: the new row is laid out by then
@@ -194,28 +223,37 @@ struct SessionDetailView: View {
                 Spacer(minLength: 48)
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(m.text)
-                        .font(mono(13))
+                        .font(ui(15))
                         .foregroundStyle(m.detail == nil ? .primary : .secondary)
                         .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 16).fill(knifeAccent.opacity(m.detail == nil ? 0.22 : 0.1)))
+                        .background(RoundedRectangle(cornerRadius: 16).fill(theme.accent.color.opacity(m.detail == nil ? 0.22 : 0.1)))
                         .textSelection(.enabled)
-                    if let d = m.detail { Text(d).font(mono(9)).foregroundStyle(.tertiary) }
+                    if let d = m.detail { Text(d).font(ui(11)).foregroundStyle(.tertiary) }
                 }
             }
         case .assistant:
             Text(markdown(m.text))
-                .font(mono(13))
+                .font(ui(15))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
         case .tool:
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
-                    Text(m.text).font(mono(11)).lineLimit(1)
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).padding(.top, 3)
+                    Text(m.text).font(mono(12))
+                        .lineLimit(expandedTools.contains(m.id) ? nil : 2)  // tap for the rest
+                        .textSelection(.enabled)
                 }
-                if let d = m.detail { Text(d).font(mono(10)).padding(.leading, 15) }
+                if let d = m.detail, expandedTools.contains(m.id) { // the full input rides along when opened
+                    Text(d).font(mono(11)).padding(.leading, 15).textSelection(.enabled)
+                }
             }
             .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if expandedTools.contains(m.id) { expandedTools.remove(m.id) } else { expandedTools.insert(m.id) }
+            }
         }
     }
 
@@ -228,17 +266,17 @@ struct SessionDetailView: View {
 
     private func promptCard(_ p: ScreenPrompt, _ tab: MirroredTab) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let t = p.title { Text(t).font(mono(11, bold: true)).foregroundStyle(knifeOrange) }
-            ForEach(p.body, id: \.self) { Text($0).font(mono(12)) }
+            if let t = p.title { Text(t).font(ui(13, bold: true)).foregroundStyle(theme.attention.color) }
+            ForEach(p.body, id: \.self) { Text($0).font(ui(14)) }
             ForEach(p.options.indices, id: \.self) { i in
                 Button { store.send("\(i + 1)", to: tab) } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("\(i + 1)").font(mono(12, bold: true))
-                        Text(p.options[i]).font(mono(12)).multilineTextAlignment(.leading)
+                        Text("\(i + 1)").font(ui(14, bold: true))
+                        Text(p.options[i]).font(ui(14)).multilineTextAlignment(.leading)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(knifeAccent.opacity(0.18)))
+                    .background(RoundedRectangle(cornerRadius: 10).fill(theme.accent.color.opacity(0.18)))
                 }
                 .buttonStyle(.plain)
             }
@@ -252,13 +290,13 @@ struct SessionDetailView: View {
             }
         }
         .padding(12)
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(knifeOrange, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(theme.attention.color, lineWidth: 1))
     }
 
     private var workingRow: some View {
         HStack(spacing: 8) {
-            PulseDot(color: knifeAccent)
-            Text("working…").font(mono(11)).foregroundStyle(.secondary)
+            PulseDot(color: theme.accent.color)
+            Text("working…").font(ui(13)).foregroundStyle(.secondary)
         }
     }
 
@@ -274,7 +312,8 @@ struct SessionDetailView: View {
         // terminal's own footer (input box + progress bars) instead of
         // squeezing the view; the bar floats above the keyboard.
         ZStack(alignment: .bottom) {
-            MirrorTextView(styled: tab.styled, dark: scheme == .dark)
+            MirrorTextView(styled: tab.styled, dark: scheme == .dark,
+                           size: CGFloat(mirrorSize), wrap: mirrorWrap)
                 .ignoresSafeArea(.keyboard)
             VStack(spacing: 0) {
                 // the screen can't show what was just sent until the Mac has typed it and republished
@@ -732,27 +771,30 @@ private func uiColor(_ c: TermTheme.RGB, alpha: CGFloat = 1) -> UIColor {
 struct MirrorTextView: UIViewRepresentable {
     let styled: Data
     let dark: Bool
+    let size: CGFloat
+    let wrap: Bool
 
     func makeUIView(context: Context) -> MirrorTextUIView {
         let tv = MirrorTextUIView()
         tv.isEditable = false
         tv.isSelectable = true
         tv.alwaysBounceVertical = true
-        tv.showsHorizontalScrollIndicator = false
+        tv.showsHorizontalScrollIndicator = true
+        tv.startPinchToZoom()
         tv.keyboardDismissMode = .interactive
         // room for the overlaid compose bar so scrolled-to-bottom content clears it
         tv.contentInset.bottom = 52
         tv.verticalScrollIndicatorInsets.bottom = 52
         tv.textContainerInset = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
-        tv.linkTextAttributes = [
-            .foregroundColor: UIColor(knifeAccent),
-            .underlineStyle: NSUnderlineStyle.single.rawValue,
-        ]
         return tv
     }
 
     func updateUIView(_ tv: MirrorTextUIView, context: Context) {
-        tv.render(styled: styled, dark: dark)
+        tv.linkTextAttributes = [
+            .foregroundColor: (dark ? TermTheme.dark : TermTheme.light).accent.uiColor,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+        ]
+        tv.render(styled: styled, dark: dark, size: size, wrap: wrap)
     }
 }
 
@@ -760,6 +802,24 @@ final class MirrorTextUIView: UITextView {
     private var lastStyled = Data()
     private var lastDark: Bool?
     private var lastWidth: CGFloat = 0
+    private var lastSize: CGFloat = 12
+    private var lastWrap = true
+    private var pinchBase: CGFloat = 12
+
+    /// Pinch changes the point size and re-renders, so text stays sharp at any
+    /// zoom (a transform would just blow up the same bitmap).
+    func startPinchToZoom() {
+        addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
+    }
+
+    @objc private func pinched(_ g: UIPinchGestureRecognizer) {
+        if g.state == .began { pinchBase = lastSize }
+        let next = max(4, min(24, pinchBase * g.scale))
+        guard abs(next - lastSize) > 0.15 else { return }
+        lastSize = next
+        UserDefaults.standard.set(Double(next), forKey: "knife.mirrorSize")
+        rerender()
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -769,10 +829,12 @@ final class MirrorTextUIView: UITextView {
         }
     }
 
-    func render(styled: Data, dark: Bool) {
-        guard styled != lastStyled || dark != lastDark else { return }
+    func render(styled: Data, dark: Bool, size: CGFloat, wrap: Bool) {
+        guard styled != lastStyled || dark != lastDark || size != lastSize || wrap != lastWrap else { return }
         lastStyled = styled
         lastDark = dark
+        lastSize = size
+        lastWrap = wrap
         rerender()
     }
 
@@ -781,18 +843,29 @@ final class MirrorTextUIView: UITextView {
         backgroundColor = uiColor(theme.background)
         guard bounds.width > 40, let screen = StyledScreen.decode(lastStyled) else { return }
 
-        let size: CGFloat = 12
-        let regular = UIFont(name: "Space Mono", size: size) ?? .monospacedSystemFont(ofSize: size, weight: .regular)
-        let boldFont = UIFont(name: "Space Mono Bold", size: size) ?? .monospacedSystemFont(ofSize: size, weight: .bold)
-        let cellW = ("W" as NSString).size(withAttributes: [.font: regular]).width
         let usable = bounds.width - textContainerInset.left - textContainerInset.right - 2 * textContainer.lineFragmentPadding
+        // Actual size: let the container run as wide as the Mac's screen and scroll
+        // sideways. Wrapped: the container tracks the phone and lines are folded.
+        textContainer.widthTracksTextView = lastWrap
+        let tall = CGFloat.greatestFiniteMagnitude
+        textContainer.size = CGSize(width: lastWrap ? usable : 100_000, height: tall)
+        let size = lastSize
+        let regular = Self.font(size: size, bold: false)
+        let boldFont = Self.font(size: size, bold: true)
+        let cellW = ("W" as NSString).size(withAttributes: [.font: regular]).width
         let cols = max(20, Int(usable / cellW))
 
-        let para = NSMutableParagraphStyle()
-        para.lineBreakMode = .byCharWrapping
+        // Prose wraps on words; box drawing and rules wrap on characters, so the
+        // desktop's frames keep their shape instead of being re-flowed as words.
+        // At actual size nothing wraps at all — that's the point of the mode.
+        let prose = NSMutableParagraphStyle(); prose.lineBreakMode = lastWrap ? .byWordWrapping : .byClipping
+        let boxes = NSMutableParagraphStyle(); boxes.lineBreakMode = lastWrap ? .byCharWrapping : .byClipping
         let out = NSMutableAttributedString()
         for (i, line) in screen.lines.enumerated() {
-            for run in Self.squeeze(line, toCols: cols) {
+            let para = Self.isBoxDrawing(line) ? boxes : prose
+            // Squeezing rules and padding is a fit-the-phone trick; at actual size
+            // the line is shown exactly as the Mac drew it.
+            for run in (lastWrap ? Self.squeeze(line, toCols: cols) : line) {
                 let style = run.s ?? 0
                 var attrs: [NSAttributedString.Key: Any] = [.paragraphStyle: para]
                 attrs[.font] = style & StyledScreen.styleBold != 0 ? boldFont : regular
@@ -808,7 +881,7 @@ final class MirrorTextUIView: UITextView {
                 out.append(NSAttributedString(string: run.t, attributes: attrs))
             }
             if i < screen.lines.count - 1 {
-                out.append(NSAttributedString(string: "\n", attributes: [.font: regular, .paragraphStyle: para]))
+                out.append(NSAttributedString(string: "\n", attributes: [.font: regular, .paragraphStyle: prose]))
             }
         }
 
@@ -821,6 +894,18 @@ final class MirrorTextUIView: UITextView {
             layoutIfNeeded()
             let y = max(0, contentSize.height - bounds.height + adjustedContentInset.bottom)
             setContentOffset(CGPoint(x: 0, y: y), animated: false)
+        }
+    }
+
+    static func font(size: CGFloat, bold: Bool) -> UIFont {
+        UIFont(name: bold ? "JetBrains Mono Bold" : "JetBrains Mono", size: size)
+            ?? .monospacedSystemFont(ofSize: size, weight: bold ? .bold : .regular)
+    }
+
+    /// A line carrying box-drawing or block characters is a frame, not a sentence.
+    static func isBoxDrawing(_ line: [TermRun]) -> Bool {
+        line.contains { run in
+            run.t.unicodeScalars.contains { (0x2500...0x259F).contains(Int($0.value)) }
         }
     }
 
