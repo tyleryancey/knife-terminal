@@ -2,12 +2,17 @@
 # The build is ad-hoc signed (no Apple account on the runner): not notarized, no
 # iCloud entitlement. release.sh is still the notarized CW&T release.
 # Its update feed is appcast-tyler.xml (empty), so no CW&T, Eddie or Andrew release replaces it.
-# Every push to tyler that touches the app is built, tested and smoke-tested. A release is
-# published only from a manual run or a commit whose message contains [release], and only
-# for a version in apple/project.yml that has no release yet.
+# Every push to tyler that touches the app is built, tested and smoke-tested, and so is a manual
+# run. A release is published only from a manual run with "publish" ticked or a commit whose
+# message contains [release], and only for a version in apple/project.yml that has no release yet.
 name: Fork release
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a release (unticked = build and test only)
+        type: boolean
+        default: false
   push:
     branches: [tyler]
     paths:
@@ -79,7 +84,7 @@ jobs:
           path: ${{ env.ZIP }}
 
       - name: Publish
-        if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release]')
+        if: (github.event_name == 'workflow_dispatch' && inputs.publish) || contains(github.event.head_commit.message, '[release]')
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "$TAG already released; built only"
